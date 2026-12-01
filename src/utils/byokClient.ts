@@ -532,13 +532,22 @@ export function classifyByokError(status: number, bodyText: string): {
   retryable: boolean;
 } {
   const lower = (bodyText || '').toLowerCase();
-  const isQuotaExhausted =
+  const isZeroLimitOrBilling =
     status === 402 ||
-    /exceeded your current quota|billing details|insufficient_quota|limit:\s*0\b|credit balance is too low/i.test(lower);
+    /\blimit:\s*0\b|insufficient_quota|credit balance is too low|per[-_\s]?day|daily quota|monthly quota/i.test(lower);
+  const isPerMinuteRpmLimit =
+    !isZeroLimitOrBilling &&
+    /requests per minute|per[-_\s]?minute|\brpm\b|rate[-_\s]?limit|too many requests/i.test(lower);
+  if (isPerMinuteRpmLimit) {
+    return { category: 'rate_limit', quotaExhausted: false, retryable: true };
+  }
+  const isQuotaExhausted =
+    isZeroLimitOrBilling ||
+    /exceeded your current quota|billing details/i.test(lower);
   if (isQuotaExhausted) {
     return { category: 'quota_exhausted', quotaExhausted: true, retryable: false };
   }
-  if (status === 429 || /rate limit|too many requests|requests per minute/i.test(lower)) {
+  if (status === 429) {
     return { category: 'rate_limit', quotaExhausted: false, retryable: true };
   }
   if (status === 401 || status === 403 || /invalid api key|unauthorized|permission/i.test(lower)) {
@@ -556,16 +565,42 @@ export function classifyByokError(status: number, bodyText: string): {
   return { category: 'network', quotaExhausted: false, retryable: status >= 500 };
 }
 
-export function parseRetryAfterMs(resp: Response): number | null {
+export function parseRetryAfterMs(resp: Response, bodyText?: string): number | null {
   const raw = resp.headers.get('retry-after')?.trim();
-  if (!raw) return null;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.round(seconds * 1000);
+  if (raw) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.round(seconds * 1000);
+    }
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) {
+      return Math.max(0, dateMs - Date.now());
+    }
   }
-  const dateMs = Date.parse(raw);
-  if (Number.isFinite(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
+  if (bodyText) {
+    const retryInMatch = bodyText.match(/please retry in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b/i);
+    if (retryInMatch) {
+      const val = Number(retryInMatch[1]);
+      if (Number.isFinite(val) && val >= 0) {
+        const ms = retryInMatch[2].toLowerCase() === 'ms' ? val : val * 1000;
+        return Math.round(ms + 600);
+      }
+    }
+    const retryDelayMatch = bodyText.match(/"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"/i);
+    if (retryDelayMatch) {
+      const sec = Number(retryDelayMatch[1]);
+      if (Number.isFinite(sec) && sec >= 0) {
+        return Math.round(sec * 1000 + 600);
+      }
+    }
+    if (
+      resp.status === 429 &&
+      /requests per minute|per[-_\s]?minute|\brpm\b/i.test(bodyText) &&
+      !/\blimit:\s*0\b/i.test(bodyText)
+    ) {
+      // Wait until the current 60s RPM window resets (+1s safety margin)
+      return Math.max(5_000, 61_000 - (Date.now() % 60_000));
+    }
   }
   return null;
 }
@@ -592,7 +627,7 @@ async function withGatewaySchedule<T>(
     const now = Date.now();
     const until = gatewayCooldownUntil.get(gatewayKey) || 0;
     if (until > now && !signal?.aborted) {
-      const waitMs = Math.min(12_000, until - now);
+      const waitMs = Math.min(65_000, until - now);
       schedulerWaitMs = waitMs;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -630,9 +665,9 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
     temperature = 0.25,
     maxTokens = 12288,
     timeoutMs = 90_000,
-    maxRetries = 2,
+    maxRetries = 3,
     baseRetryDelayMs = 900,
-    maxRetryDelayMs = 12_000,
+    maxRetryDelayMs = 65_000,
     dedupeKey,
     enforceValidHistory = true,
     signal,
@@ -751,12 +786,16 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
           );
         }
         if (resp.status === 429) rateLimitHit = true;
-        const headerDelay = parseRetryAfterMs(resp);
-        const expDelay = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** retry);
+        const headerDelay = parseRetryAfterMs(resp, peekBody);
+        const capMs = resp.status === 429 ? maxRetryDelayMs : Math.min(12_000, maxRetryDelayMs);
+        const expDelay = Math.min(capMs, baseRetryDelayMs * 2 ** retry);
         const jitter = Math.round(Math.random() * Math.min(400, expDelay * 0.25));
-        const waitMs = Math.min(maxRetryDelayMs, (headerDelay !== null ? Math.max(headerDelay, expDelay) : expDelay) + jitter);
+        const waitMs = Math.min(
+          capMs,
+          (headerDelay !== null ? Math.max(headerDelay, headerDelay === 0 ? 0 : expDelay) : expDelay) + jitter,
+        );
         if (resp.status === 429) {
-          gatewayCooldownUntil.set(gatewayKey, Date.now() + Math.min(4000, waitMs));
+          gatewayCooldownUntil.set(gatewayKey, Date.now() + waitMs);
         }
         await sleepBackoff(waitMs);
         resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });

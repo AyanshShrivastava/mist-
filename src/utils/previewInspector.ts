@@ -429,7 +429,7 @@ export async function inspectRenderedPreviewInBrowser(
         const target = explicitSel
           ? document.querySelector(explicitSel)
           : Array.from(document.querySelectorAll('button, [role="button"], a')).find((el) =>
-              /play|deploy|start|enter|join|quick|launch|arena/i.test((el.textContent || '').trim())
+              /play|deploy|start|enter|join|quick|launch|arena|select\s*mission|mission|begin/i.test((el.textContent || '').trim())
             );
         if (target && typeof target.click === 'function') {
           target.click();

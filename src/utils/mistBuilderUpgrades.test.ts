@@ -151,6 +151,37 @@ test('Part 4: callByokAgentTurn preserves extra_content, handles Retry-After bac
   assert.equal(classifyByokError(404, 'no longer available').category, 'unsupported_model');
   assert.equal(classifyByokError(401, 'invalid api key').category, 'auth');
   assert.equal(parseRetryAfterMs(new Response('', { headers: { 'Retry-After': '2' } })), 2000);
+
+  // Google Free-Tier RPM 429 ("Quota exceeded ... requests per minute limit exceeded ... Please retry in 0.01s")
+  // must classify as rate_limit (retryable), NOT permanent quota_exhausted!
+  const rpmBody =
+    'You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 5, model: gemini-3-flash, description: Generate content requests per minute limit exceeded on Free Tier. Please retry in 0.01s.';
+  assert.equal(classifyByokError(429, rpmBody).category, 'rate_limit');
+  assert.equal(classifyByokError(429, rpmBody).quotaExhausted, false);
+
+  let rpmAttempts = 0;
+  const rpmResp = await callByokAgentTurn({
+    config: { provider: 'custom', name: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3-flash-preview', apiKey: 'sk-test' },
+    messages: [{ role: 'user', content: 'continue' }],
+    skipDnsLookup: true,
+    fetchImpl: (async () => {
+      rpmAttempts += 1;
+      if (rpmAttempts === 1) {
+        return new Response(JSON.stringify({ error: { code: 429, message: rpmBody } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Recovered after RPM wait' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(rpmResp.text, 'Recovered after RPM wait');
+  assert.equal(rpmResp.telemetry?.quotaExhausted, false);
+  assert.equal(rpmResp.telemetry?.rateLimitHit, true);
+  assert.equal(rpmResp.telemetry?.attempts, 2);
 });
 
 test('Part 4/5/6: runMistBuilderAgent batches via write_files, deduplicates read_file, catches dead modules, and preserves checkpoint on quota interruption', async () => {
