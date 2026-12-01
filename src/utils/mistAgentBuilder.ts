@@ -1,6 +1,7 @@
 import type {
   AgentToolActivity,
   AiProviderConfig,
+  BuilderTelemetrySummary,
   McpApprovalRequest,
   McpServerConfig,
   McpServerCredential,
@@ -10,6 +11,7 @@ import type {
   PreviewHealthSnapshot,
   ProjectFile,
   TerminalLogEntry,
+  VerificationSummaryReport,
   WebSearchConfig,
   WebSearchMode,
   WebSearchOutcome,
@@ -17,11 +19,22 @@ import type {
 import {
   callByokAgentTurn,
   callByokCompletionRaw,
+  compactAgentMessages,
+  ProviderHttpError,
   type ByokChatMessage,
   type ByokMessageContentPart,
   type ByokToolCall,
   type ByokToolDefinition,
 } from './byokClient';
+import {
+  buildCompactProjectManifest,
+  classifyPromptIntent,
+  evaluateRequirementsAndVerification,
+} from './mistBuilderIntelligence';
+import {
+  inspectRenderedPreviewInBrowser,
+  type PreviewInspectionResult,
+} from './previewInspector';
 import { redactSecrets } from './aiErrors';
 import { createSafeId, maskApiKey, mergeProjectFiles, normalizeProjectFilePath } from './projectOps';
 import {
@@ -81,6 +94,16 @@ export interface AgentBuilderParams {
   skipDnsLookup?: boolean;
   lookupFn?: LookupFn;
   maxIterations?: number;
+  enablePreviewInspection?: boolean;
+  inspectPreviewImpl?: (
+    html: string,
+    opts?: { waitMs?: number; clickSelector?: string },
+  ) => Promise<PreviewInspectionResult>;
+  retryOptions?: {
+    maxRetries?: number;
+    baseRetryDelayMs?: number;
+    maxRetryDelayMs?: number;
+  };
   onEvent?: (event: Record<string, unknown>) => void;
 }
 
@@ -95,6 +118,12 @@ export interface AgentBuilderResult {
   searchOutcome?: WebSearchOutcome;
   buildVerified: boolean;
   buildError?: string;
+  telemetry?: BuilderTelemetrySummary;
+  verificationReport?: VerificationSummaryReport;
+  firstAttemptReport?: VerificationSummaryReport;
+  previewInspection?: PreviewInspectionResult;
+  checkpointSaved?: boolean;
+  failureDiagnosis?: string;
 }
 
 const MIST_AGENT_SYSTEM_PROMPT = `You are Mist Agent, an elite autonomous software architect, product designer, UI engineer, and debugger.
@@ -102,24 +131,23 @@ You operate inside Mist's isolated project workspace with real tools and a real 
 Never pretend you edited files or ran checks without actually invoking tools and reading their outputs.
 
 BUILT-IN CAPABILITIES & WORKFLOW:
-1. Explore & Plan:
-   - In refine or debug tasks, use \`list_files\`, \`read_file\`, and \`search_files\` to inspect existing code before editing.
-   - Never delete or overwrite working functionality unnecessarily. Use \`edit_file\` for surgical multi-line changes and \`write_file\` when creating new files or major rewrites.
-2. Build Production Quality Code:
-   - Build complete React 19 + TypeScript (.tsx) + Tailwind CSS v4 (CSS starts with \`@import "tailwindcss";\`) + Three.js / Canvas apps with genuine interactive state, form validation, accessibility, responsive layout (390px mobile to desktop), and crisp contrast.
-   - "src/App.tsx" MUST exist and export \`export default function App()\`.
+1. Explore & Plan Efficiency:
+   - In refine or debug tasks, use \`list_files\`, \`read_file\`, and \`search_files\` to inspect only affected modules before editing. Avoid re-reading unchanged files.
+   - Use \`write_files\` to create or update multiple cohesive files in a single tool call when scaffolding new features or refactoring cleanly (dramatically lowers latency and rate-limit overhead).
+   - Use \`edit_file\` for surgical line-level fixes on existing files and \`delete_file\` to remove obsolete files.
+2. Production Architecture & Implementation Completeness:
+   - Build complete React 19 + TypeScript (.tsx) + Tailwind CSS v4 (CSS starts with \`@import "tailwindcss";\`) + Three.js / Express WebSocket apps with genuine working gameplay/business logic, clear contrast (always set explicit light text colors like \`text-white\` on dark scrims), accessibility, and zero horizontal overflow on desktop (1280x800) and mobile landscape (844x390).
+   - "src/App.tsx" MUST exist, export \`export default function App()\`, and actively import and exercise EVERY helper/enemy/HUD/control module you create — NEVER leave unimported dead files (like unused enemies.ts or omitted multiplayer servers).
    - "src/index.css" MUST exist and start with \`@import "tailwindcss";\`.
-   - Allowed imports: \`react\`, \`react-dom/client\`, \`lucide-react\`, \`three\`, \`three/addons/*\`, and local relative imports (\`./components/...\`). Never invent non-existent packages or external broken URLs.
-   - Never use \`// TODO\`, empty click handlers, \`alert()\`, or \`<a href="/...">\` for buttons (use \`<button type="button" onClick={...}>\`).
-   - Generated apps must NEVER prompt end users for API keys. When live App AI is enabled/requested, call \`fetch('/api/app-ai', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, messages, systemInstruction }) })\` or \`window.mistAI\`.
-3. Mandatory Terminal Build Verification & Auto-Debug:
-   - Before presenting your final answer, ALWAYS call \`run_terminal\` with \`{ "command": "build" }\` (runs Mist's real TypeScript compiler + esbuild + Tailwind compiler in the isolated project sandbox).
-   - If \`run_terminal\` returns non-zero exitCode or any TS/syntax/semicolon/import errors, read the affected file, fix every error cleanly, and re-run \`run_terminal({ command: "build" })\` until exitCode === 0.
-4. External Tools & Live Search:
-   - Use \`web_search\` when live documentation or current facts are required.
-   - Use connected MCP server tools when inspecting or managing external services (Render, GitHub, etc.). Never fabricate MCP tool output.
-5. Honest Reporting:
-   - In your final response (JSON or clear summary), state only the files actually modified/created and verified build results.`;
+   - For 3D tactical shooters / outdoor environments (unless a dark/night theme was specifically requested): use \`THREE.PerspectiveCamera\`, coherent sunlit sky gradient dome + exponential fog + \`DirectionalLight\` + \`HemisphereLight\`, textured terrain + roads + varied buildings/hills/trees, obstacle AABB collisions, \`PointerLockControls\` or pointer-lock + mouse-drag look fallback, camera-relative WASD + \`Space\` jump/gravity, centered crosshair, raycast shooting + tracers + ammo/reload + HP/K-D HUD, active spawned enemy bots from \`src/game/enemies.ts\`, >= 2 distinct selectable maps, responsive \`window.addEventListener('resize', ...)\`, complete \`844x390\` mobile horizontal controls (thumbstick, touch look pad, Fire/Aim/Jump/Reload), and real WebSocket \`server/\` + client multiplayer when requested.
+   - Allowed client imports: \`react\`, \`react-dom/client\`, \`lucide-react\`, \`motion/react\`, \`framer-motion\`, \`three\`, \`three/addons/*\`, and local relative imports (\`./components/...\`). Never invent non-existent packages or broken URLs.
+   - Never use \`// TODO\`, empty click handlers, \`alert()\`, or fake \`localStorage\` when real backend APIs/WebSockets are required.
+   - Generated apps must NEVER prompt end users for API keys. When interactive App AI is enabled/requested, call \`fetch('/api/app-ai', ...)\` or \`window.mistAI\`.
+3. Mandatory Terminal Build + Chrome Visual/Gameplay Verification:
+   - Before presenting your final answer, ALWAYS call \`run_terminal\` with \`{ "command": "build" }\` (runs TypeScript + esbuild + Tailwind in the isolated sandbox) and, when available, \`inspect_preview\` to verify the live post-CTA rendered screenshot, sky/HUD contrast, reticle centering, input delta, and mobile layout.
+   - Fix EVERY build, runtime, contrast, dead-code, or missing-feature issue before finishing.
+4. External Tools & Honest Reporting:
+   - Never fabricate MCP tool output or claim features are verified if they are partial, dead-code, or unexecuted.`;
 
 function extractJsonObjectSafe(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
@@ -148,7 +176,7 @@ function extractJsonObjectSafe(raw: string): Record<string, unknown> | null {
   }
 }
 
-function buildCoreTools(allowWebSearch: boolean): ByokToolDefinition[] {
+function buildCoreTools(allowWebSearch: boolean, allowPreviewInspect: boolean): ByokToolDefinition[] {
   const tools: ByokToolDefinition[] = [
     {
       type: 'function',
@@ -197,7 +225,7 @@ function buildCoreTools(allowWebSearch: boolean): ByokToolDefinition[] {
       type: 'function',
       function: {
         name: 'write_file',
-        description: 'Create a new file or completely replace an existing file in the project workspace.',
+        description: 'Create a new file or completely replace a single file in the project workspace.',
         parameters: {
           type: 'object',
           properties: {
@@ -205,6 +233,32 @@ function buildCoreTools(allowWebSearch: boolean): ByokToolDefinition[] {
             content: { type: 'string', description: 'Complete file content (never truncated)' },
           },
           required: ['path', 'content'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'write_files',
+        description:
+          'Batch-write multiple cohesive workspace files in a single tool call to avoid sequential RPM rate-limit bottlenecks and cut redundant context turns.',
+        parameters: {
+          type: 'object',
+          properties: {
+            files: {
+              type: 'array',
+              description: 'Array of { path, content } objects to write together cleanly.',
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'string' },
+                  content: { type: 'string' },
+                },
+                required: ['path', 'content'],
+              },
+            },
+          },
+          required: ['files'],
         },
       },
     },
@@ -258,6 +312,23 @@ function buildCoreTools(allowWebSearch: boolean): ByokToolDefinition[] {
     },
   ];
 
+  if (allowPreviewInspect) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'inspect_preview',
+        description:
+          'Compile and run the live app in headless Chrome WebGL (clicking DEPLOY/Play automatically), inspect desktop (1280x800) & mobile landscape (844x390), check sky/HUD contrast, reticle centering, gameplay input delta, and requirement reachability.',
+        parameters: {
+          type: 'object',
+          properties: {
+            clickSelector: { type: 'string', description: 'Optional CSS selector to click before inspecting gameplay.' },
+          },
+        },
+      },
+    });
+  }
+
   if (allowWebSearch) {
     tools.push({
       type: 'function',
@@ -287,6 +358,27 @@ function buildActiveKeySummary(config: AiProviderConfig): string {
   return `- The user's active BYOK API key (${masked} on ${providerTitle} · ${config.model}) IS ALREADY CONFIGURED AND ACTIVE in Mist — if interactive App AI is enabled, POST /api/app-ai automatically authenticates using that key (never prompt users for an API key).`;
 }
 
+function buildDomainArchitectureDirective(prompt: string, files: ProjectFile[]): string {
+  const profile = classifyPromptIntent(prompt, files);
+  if (profile.domain !== 'game_3d') return '';
+  const checklist: string[] = [
+    '- 3D ENGINE & SKY: Use THREE.PerspectiveCamera + THREE.WebGLRenderer({ antialias: true }). Render a coherent sunlit sky gradient dome + directional shadows + HemisphereLight + fog (unless a night/dark setting was explicitly requested — do NOT leave an accidental 0x050508 void).',
+    '- PLAYER CONTROLLER & PHYSICS: Implement smooth pointer-lock mouse look WITH click/drag fallback, camera-relative WASD movement, Space jump + gravity + ground detection, and AABB obstacle/building collision sliding.',
+    '- HUD & RETICLE: Put high-contrast text-white badges on HUD panels and place the aiming reticle cleanly at viewport center (fixed inset-0 flex items-center justify-center pointer-events-none).',
+    '- COMBAT & BOTS: Import and spawn active 3D enemy bots cleanly in src/App.tsx (never leave dead unimported src/game/enemies.ts!), wire raycast hit detection, visible tracers/muzzle flash, reload (R), HP/damage, and respawning.',
+  ];
+  if (profile.wantsMultipleMaps) {
+    checklist.push('- MULTIPLE MAPS: Build >= 2 genuinely distinct selectable maps with separate geometry/colliders/spawn points and clean map-switching teardown.');
+  }
+  if (profile.wantsMultiplayer) {
+    checklist.push('- MULTIPLAYER: Implement real WebSocket server code (server/gameServer.ts) + client WebSocket connection with player join/leave, state sync, and disconnect cleanup (never call local bots multiplayer).');
+  }
+  if (profile.wantsMobileControls) {
+    checklist.push('- MOBILE & RESIZE: Include window.addEventListener("resize", ...) camera/renderer handling plus complete 844x390 landscape controls (movement thumbstick, touch-look pad, Fire, Aim, Jump, Reload).');
+  }
+  return `\nDOMAIN ARCHITECTURE & ACCEPTANCE CHECKLIST:\n${checklist.join('\n')}`;
+}
+
 function buildInitialUserMessage(
   params: AgentBuilderParams,
   files: ProjectFile[],
@@ -298,23 +390,25 @@ function buildInitialUserMessage(
 
   const modelNote = buildActiveKeySummary(params.config);
   const searchSuffix = initialSearchContext ? `\n\n${initialSearchContext}` : '';
+  const domainChecklist = buildDomainArchitectureDirective(params.instruction, files);
 
   if (params.mode === 'generate') {
     const promptText = `Create a complete, high-craft interactive React + TypeScript + Tailwind CSS application for this request:
 "${params.instruction.trim()}"
 
 ${aiDirective}
-${modelNote}${searchSuffix}
+${modelNote}${domainChecklist}${searchSuffix}
 
-Use \`write_file\` to create cohesive files (starting with \`src/App.tsx\` and \`src/index.css\`), then call \`run_terminal\` with \`{ "command": "build" }\` to verify TypeScript + esbuild compilation cleanly before finishing.
+Batch cohesive files cleanly with \`write_files\` (or \`write_file\`), verify EVERY requirement module is imported/reachable from \`src/App.tsx\`, call \`run_terminal({ "command": "build" })\` cleanly before finishing${params.enablePreviewInspection ? ' and `inspect_preview` if available' : ''}.
 When finished, summarize what you built and respond with:
 {"projectName":"Short Title","description":"One sentence summary","summary":"Concise summary of verified work"}`;
     return promptText;
   }
 
-  const fileListOverview = files
-    .map((f) => `- ${f.path} (${f.content.split('\n').length} lines, ${f.content.length} bytes)`)
-    .join('\n');
+  const curated = buildCompactProjectManifest(files, params.instruction, {
+    maxFileBodies: params.mode === 'verify_preview' ? 5 : 4,
+    maxChars: 14_000,
+  });
 
   if (params.mode === 'refine') {
     const elemNote = params.selectedElement
@@ -324,16 +418,18 @@ When finished, summarize what you built and respond with:
 "${params.instruction.trim()}"${elemNote}
 
 ${aiDirective}
-${modelNote}${searchSuffix}
+${modelNote}${domainChecklist}${searchSuffix}
 
-Current workspace files:
-${fileListOverview}
+Project Symbol Manifest:
+${curated.manifestText}
 
-Inspect relevant files with \`read_file\`, apply surgical edits with \`edit_file\` or \`write_file\` across every affected file, and ALWAYS run \`run_terminal\` with \`{ "command": "build" }\` before finishing.
+Most Relevant Files (call \`read_file\` only for omitted modules if needed):
+${curated.selectedFilesText}
+
+Apply surgical edits with \`edit_file\`, \`write_file\`, or \`write_files\` across every affected file, and ALWAYS run \`run_terminal\` with \`{ "command": "build" }\` before finishing.
 When finished, respond with a concise summary or JSON \`{"summary":"..."}\`.`;
   }
 
-  // verify_preview mode: includes live browser runtime logs + DOM health + optional PNG screenshot!
   const consoleText = (params.previewConsoleEntries || [])
     .slice(-20)
     .map((c) => `[${c.level}] ${c.message}${c.source ? ` (${c.source}:${c.line ?? '?'})` : ''}`)
@@ -342,9 +438,9 @@ When finished, respond with a concise summary or JSON \`{"summary":"..."}\`.`;
   const h = params.previewHealth;
   const healthSummary = h
     ? [
-        `Viewport: ${h.viewportWidth}x${h.viewportHeight}`,
-        `Root HTML length: ${h.rootHtmlLength}, Visible text chars: ${h.textLength}, Elements: ${h.elementCount}, Canvases: ${h.canvasCount}`,
-        `Horizontal overflow: ${h.horizontalOverflowPx}px, Broken images: ${h.brokenImages}`,
+        `Viewport: ${h.viewportWidth}x${h.viewportHeight}, MobileLandscapeOverflow: ${h.mobileLandscapeOverflowPx ?? 'n/a'}px`,
+        `Elements: ${h.elementCount}, Canvases: ${h.canvasCount}, Luminance: ${h.meanLuminance ?? 'n/a'}, NearBlackRatio: ${h.nearBlackRatio ?? 'n/a'}`,
+        `HUD Contrast OK: ${h.hudContrastOk ?? 'n/a'}, Reticle Centered: ${h.reticleCentered ?? 'n/a'}, CanvasFrameDelta: ${h.canvasFrameDelta ?? 'n/a'}`,
         `Runtime errors: ${h.runtimeErrorCount}, Console errors: ${h.consoleErrorCount}`,
       ].join('\n')
     : 'No DOM health metrics captured.';
@@ -352,7 +448,7 @@ When finished, respond with a concise summary or JSON \`{"summary":"..."}\`.`;
   const textPart = `LIVE PREVIEW INSPECTION & AUTO-FIX REQUEST for "${params.projectName || 'Mist App'}":
 User/System context: ${params.instruction}
 
-${modelNote}
+${modelNote}${domainChecklist}
 
 Captured Preview DOM & Layout Health:
 ${healthSummary}
@@ -360,11 +456,13 @@ ${healthSummary}
 Captured Browser Runtime Console / Errors:
 ${consoleText || '(none)'}
 
-Current workspace files:
-${fileListOverview}
+Project Symbol Manifest:
+${curated.manifestText}
 
-Diagnose every runtime error, blank screen, horizontal overflow, or visual/layout bug shown in the telemetry${h?.screenshotDataUrl?.startsWith('data:image/png;base64,') ? ' and attached preview screenshot' : ''}.
-Read the affected file(s), fix all bugs cleanly using \`edit_file\` / \`write_file\`, and run \`run_terminal({ "command": "build" })\` before finishing.
+Relevant Files:
+${curated.selectedFilesText}
+
+Diagnose every runtime error, blank/dark sky, contrast bug, missing mechanic, or unimported dead file. Fix ALL issues cleanly using \`edit_file\` / \`write_files\` / \`write_file\`, and run \`run_terminal({ "command": "build" })\` before finishing.
 Respond with JSON \`{"summary":"What was fixed and verified"}\`.`;
 
   if (h?.screenshotDataUrl?.startsWith('data:image/png;base64,')) {
@@ -512,7 +610,13 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
   }
 
   const allowWebSearch = Boolean(params.searchService && params.searchMode !== 'off');
-  const allTools: ByokToolDefinition[] = [...buildCoreTools(allowWebSearch), ...mcpToolDefs.slice(0, 32)];
+  const allowPreviewInspect = Boolean(
+    params.enablePreviewInspection ?? params.inspectPreviewImpl ?? !params.aiFetchImpl,
+  );
+  const allTools: ByokToolDefinition[] = [
+    ...buildCoreTools(allowWebSearch, allowPreviewInspect),
+    ...mcpToolDefs.slice(0, 32),
+  ];
 
   const mcpPromptHint =
     mcpToolDefs.length > 0
@@ -530,6 +634,70 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
   let finalDescription = '';
   let finalSummary = '';
   let usedToolsFallbackMode = false;
+  const readCache = new Set<string>();
+  const startedWallAt = Date.now();
+  const telemetry: BuilderTelemetrySummary = {
+    provider: params.config.name?.trim() || params.config.provider || 'BYOK',
+    modelId: params.config.model,
+    wallClockMs: 0,
+    modelExecutionMs: 0,
+    providerWaitMs: 0,
+    retryWaitMs: 0,
+    succeededRequests: 0,
+    failedRequests: 0,
+    rateLimitHits: 0,
+    invalidRequestErrors: 0,
+    quotaExhausted: false,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    toolCalls: 0,
+    changedFilesCount: 0,
+    compactionCount: 0,
+  };
+  let checkpointFiles: ProjectFile[] = files.length > 0 ? [...files] : [];
+  let failureDiagnosis: string | undefined;
+  let lastPreviewInspection: PreviewInspectionResult | undefined;
+  let firstAttemptReport: VerificationSummaryReport | undefined;
+
+  const inspectPreviewFn =
+    params.inspectPreviewImpl || (allowPreviewInspect ? inspectRenderedPreviewInBrowser : null);
+
+  const runLiveChromeAndRequirementCheck = async (clickSelector?: string): Promise<{
+    inspection?: PreviewInspectionResult;
+    report: VerificationSummaryReport;
+  }> => {
+    let inspection: PreviewInspectionResult | undefined;
+    let bundleErr: string | null = null;
+    if (inspectPreviewFn && files.length > 0) {
+      emit({ type: 'phase', phase: 'Rendering & testing live app in headless Chrome WebGL...' });
+      const bundled = await params.runBundle(files);
+      bundleErr = bundled.bundleError;
+      if (!bundled.bundleError && bundled.html) {
+        inspection = await inspectPreviewFn(bundled.html, clickSelector ? { clickSelector } : undefined);
+        lastPreviewInspection = inspection;
+        if (inspection.screenshotDataUrl) {
+          emit({
+            type: 'preview_snapshot',
+            screenshotDataUrl: inspection.screenshotDataUrl,
+            mobileScreenshotDataUrl: inspection.mobileScreenshotDataUrl,
+            domMetrics: inspection.domMetrics,
+          });
+        }
+      }
+    }
+    const report = evaluateRequirementsAndVerification({
+      prompt: params.instruction,
+      files,
+      buildVerified: Boolean(lastBuildResult && lastBuildResult.exitCode === 0 && !dirtySinceLastBuild) && !bundleErr,
+      buildError: bundleErr || (lastBuildResult && lastBuildResult.exitCode !== 0 ? lastBuildResult.stderr || lastBuildResult.stdout : undefined),
+      previewHealth: inspection?.domMetrics,
+      interactiveGameplay: inspection?.interactiveGameplay,
+      telemetry: { ...telemetry, changedFilesCount: changedFiles.size, wallClockMs: Date.now() - startedWallAt },
+    });
+    return { inspection, report };
+  };
 
   const recordFilesFromParsedJson = (parsed: Record<string, unknown>) => {
     if (typeof parsed.projectName === 'string' && parsed.projectName.trim()) {
@@ -615,6 +783,18 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
             typeof args.endLine === 'number' && args.endLine >= start
               ? Math.min(lines.length, Math.floor(args.endLine))
               : Math.min(lines.length, start + 299);
+          const cacheKey = `${match.path.toLowerCase()}:${start}:${end}`;
+          if (readCache.has(cacheKey)) {
+            finishActivity('done', `Cached read ${match.path} (${start}-${end})`);
+            return JSON.stringify({
+              ok: true,
+              cachedUnchanged: true,
+              path: match.path,
+              totalLines: lines.length,
+              note: 'File is unchanged since your earlier read in this session. Edit directly or read a different line range.',
+            });
+          }
+          readCache.add(cacheKey);
           const snippet = lines
             .slice(start - 1, end)
             .map((line, i) => `${start + i}: ${line}`)
@@ -666,11 +846,45 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
           });
           const res = applyVfsWriteFile({ files, path: filePath, content });
           files = res.files;
+          checkpointFiles = [...files];
+          readCache.clear();
           changedFiles.add(res.changedPath);
           dirtySinceLastBuild = true;
           emit({ type: 'file_done', path: res.changedPath });
           finishActivity('done', `Wrote ${res.changedPath} (${content.length} chars)`);
           return JSON.stringify({ ok: true, path: res.changedPath, bytes: content.length });
+        }
+
+        case 'write_files': {
+          const rawBatch = Array.isArray(args.files)
+            ? (args.files as Array<{ path?: unknown; content?: unknown }>)
+            : [];
+          if (rawBatch.length === 0) {
+            finishActivity('error', 'Empty write_files batch');
+            return JSON.stringify({ ok: false, error: 'files array must not be empty' });
+          }
+          const writtenPaths: string[] = [];
+          for (const entry of rawBatch.slice(0, 20)) {
+            const p = typeof entry?.path === 'string' ? entry.path : '';
+            const c = typeof entry?.content === 'string' ? entry.content : '';
+            if (!p.trim()) continue;
+            const norm = normalizeProjectFilePath(p);
+            emit({ type: 'file_start', path: norm, completedFiles: Array.from(changedFiles) });
+            const res = applyVfsWriteFile({ files, path: norm, content: c });
+            files = res.files;
+            changedFiles.add(res.changedPath);
+            writtenPaths.push(res.changedPath);
+            emit({ type: 'file_done', path: res.changedPath });
+          }
+          if (writtenPaths.length === 0) {
+            finishActivity('error', 'No valid files in write_files batch');
+            return JSON.stringify({ ok: false, error: 'No valid { path, content } entries provided' });
+          }
+          checkpointFiles = [...files];
+          readCache.clear();
+          dirtySinceLastBuild = true;
+          finishActivity('done', `Batch-wrote ${writtenPaths.length} file(s)`);
+          return JSON.stringify({ ok: true, writtenPaths, totalFiles: files.length });
         }
 
         case 'edit_file': {
@@ -684,6 +898,8 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
           });
           const res = applyVfsEditFile({ files, path: filePath, target, replacement });
           files = res.files;
+          checkpointFiles = [...files];
+          readCache.clear();
           changedFiles.add(res.changedPath);
           dirtySinceLastBuild = true;
           emit({ type: 'file_done', path: res.changedPath });
@@ -703,10 +919,57 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
             finishActivity('error', `Not found: ${clean}`);
             return JSON.stringify({ ok: false, error: `File "${clean}" not found.` });
           }
+          checkpointFiles = [...files];
+          readCache.clear();
           changedFiles.add(clean);
           dirtySinceLastBuild = true;
           finishActivity('done', `Deleted ${clean}`);
           return JSON.stringify({ ok: true, deleted: clean });
+        }
+
+        case 'inspect_preview': {
+          if (dirtySinceLastBuild || lastBuildResult === null) {
+            const buildFirst = await executeSandboxTerminalCommand({
+              files,
+              command: 'build',
+              source: 'agent',
+              runBundle: params.runBundle,
+            });
+            terminalEntries.push(buildFirst);
+            emit({ type: 'terminal_output', entry: buildFirst });
+            lastBuildResult = { exitCode: buildFirst.exitCode, stdout: buildFirst.stdout, stderr: buildFirst.stderr };
+            if (buildFirst.exitCode === 0) dirtySinceLastBuild = false;
+            else {
+              finishActivity('error', 'Build failed prior to browser preview');
+              return JSON.stringify({ ok: false, buildError: buildFirst.stderr || buildFirst.stdout });
+            }
+          }
+          const clickSel = typeof args.clickSelector === 'string' ? args.clickSelector : undefined;
+          const { inspection, report } = await runLiveChromeAndRequirementCheck(clickSel);
+          finishActivity(
+            report.verifiedClean ? 'done' : 'error',
+            report.verifiedClean ? 'Chrome & requirement audit clean' : `${report.remainingIssues.length} remaining issue(s)`,
+          );
+          return JSON.stringify({
+            ok: report.verifiedClean,
+            buildStatus: report.buildStatus,
+            visualStatus: report.visualStatus,
+            functionalStatus: report.functionalStatus,
+            deadFiles: report.deadFiles,
+            remainingIssues: report.remainingIssues,
+            requirements: report.requirements.map((r) => ({ id: r.id, status: r.status, actualResult: r.actualResult })),
+            inspectionAvailable: Boolean(inspection?.available),
+            domMetrics: inspection?.domMetrics
+              ? {
+                  meanLuminance: inspection.domMetrics.meanLuminance,
+                  nearBlackRatio: inspection.domMetrics.nearBlackRatio,
+                  hudContrastOk: inspection.domMetrics.hudContrastOk,
+                  reticleCentered: inspection.domMetrics.reticleCentered,
+                  canvasFrameDelta: inspection.domMetrics.canvasFrameDelta,
+                  mobileLandscapeOverflowPx: inspection.domMetrics.mobileLandscapeOverflowPx,
+                }
+              : undefined,
+          });
         }
 
         case 'run_terminal': {
@@ -862,6 +1125,33 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
     }
   };
 
+  const recordTurnTelemetry = (t?: {
+    providerWaitMs: number;
+    retryWaitMs: number;
+    attempts: number;
+    rateLimitHit: boolean;
+    quotaExhausted: boolean;
+    errorCategory?: string | null;
+    succeeded: boolean;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  }) => {
+    if (!t) return;
+    telemetry.providerWaitMs += t.providerWaitMs;
+    telemetry.retryWaitMs += t.retryWaitMs;
+    if (t.succeeded) telemetry.succeededRequests += 1;
+    else telemetry.failedRequests += 1;
+    if (t.rateLimitHit) telemetry.rateLimitHits += 1;
+    if (t.errorCategory === 'invalid_request') telemetry.invalidRequestErrors += 1;
+    if (t.quotaExhausted) telemetry.quotaExhausted = true;
+    telemetry.inputTokens += t.inputTokens;
+    telemetry.cachedInputTokens += t.cachedInputTokens;
+    telemetry.outputTokens += t.outputTokens;
+    telemetry.totalTokens += t.totalTokens;
+  };
+
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
     if (params.signal.aborted) {
       throw new Error('Request cancelled.');
@@ -877,6 +1167,17 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
       maxIterations,
     });
 
+    const preLen = messages.length;
+    const preparedMessages = compactAgentMessages(messages, {
+      maxMessages: 22,
+      maxApproxChars: 72_000,
+      keepRecentGroups: 2,
+    });
+    if (preparedMessages.length < preLen) {
+      telemetry.compactionCount += 1;
+      messages.splice(0, messages.length, ...preparedMessages);
+    }
+
     let turn;
     try {
       turn = await callByokAgentTurn({
@@ -887,11 +1188,20 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
         jsonMode: usedToolsFallbackMode,
         temperature: 0.25,
         maxTokens: 12288,
+        maxRetries: params.retryOptions?.maxRetries,
+        baseRetryDelayMs: params.retryOptions?.baseRetryDelayMs,
+        maxRetryDelayMs: params.retryOptions?.maxRetryDelayMs,
         signal: params.signal,
         fetchImpl: params.aiFetchImpl,
         skipDnsLookup: params.skipDnsLookup,
       });
+      recordTurnTelemetry(turn.telemetry);
     } catch (err) {
+      if (err instanceof ProviderHttpError && err.telemetry) {
+        recordTurnTelemetry(err.telemetry);
+      } else {
+        telemetry.failedRequests += 1;
+      }
       // If a multimodal vision turn fails with 400 on a non-vision model, degrade cleanly to text-only telemetry once!
       const msg = err instanceof Error ? err.message : '';
       const firstUser = messages[1];
@@ -908,18 +1218,45 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
           role: 'user',
           content: `${textOnly}\n\n[Note: Active model rejected image attachments; using DOM & console telemetry only.]`,
         };
-        turn = await callByokAgentTurn({
-          config: params.config,
-          messages,
-          tools: usedToolsFallbackMode ? undefined : allTools,
-          toolChoice: 'auto',
-          jsonMode: usedToolsFallbackMode,
-          temperature: 0.25,
-          maxTokens: 12288,
-          signal: params.signal,
-          fetchImpl: params.aiFetchImpl,
-          skipDnsLookup: params.skipDnsLookup,
-        });
+        try {
+          turn = await callByokAgentTurn({
+            config: params.config,
+            messages,
+            tools: usedToolsFallbackMode ? undefined : allTools,
+            toolChoice: 'auto',
+            jsonMode: usedToolsFallbackMode,
+            temperature: 0.25,
+            maxTokens: 12288,
+            maxRetries: params.retryOptions?.maxRetries,
+            baseRetryDelayMs: params.retryOptions?.baseRetryDelayMs,
+            maxRetryDelayMs: params.retryOptions?.maxRetryDelayMs,
+            signal: params.signal,
+            fetchImpl: params.aiFetchImpl,
+            skipDnsLookup: params.skipDnsLookup,
+          });
+          recordTurnTelemetry(turn.telemetry);
+        } catch (retryErr) {
+          if (retryErr instanceof ProviderHttpError && retryErr.telemetry) {
+            recordTurnTelemetry(retryErr.telemetry);
+          } else {
+            telemetry.failedRequests += 1;
+          }
+          if (checkpointFiles.length > 0 && params.mode !== 'generate' ? true : changedFiles.size > 0) {
+            files = checkpointFiles;
+            failureDiagnosis = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            break;
+          }
+          throw retryErr;
+        }
+      } else if (changedFiles.size > 0 && checkpointFiles.length > 0) {
+        // Recover partial checkpoint instead of discarding written files if rate-limit/quota hits mid-loop!
+        files = checkpointFiles;
+        failureDiagnosis =
+          err instanceof ProviderHttpError && err.category === 'quota_exhausted'
+            ? `Provider quota exhausted mid-run (checkpoint preserved): ${msg}`
+            : `Upstream provider interrupted (${msg}) — preserved ${checkpointFiles.length} checkpointed file(s).`;
+        emit({ type: 'phase', phase: failureDiagnosis });
+        break;
       } else {
         throw err;
       }
@@ -934,9 +1271,11 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
         role: 'assistant',
         content: turn.text || null,
         tool_calls: turn.toolCalls,
+        ...(turn.assistantExtraContent !== undefined ? { extra_content: turn.assistantExtraContent } : {}),
       });
 
       for (const call of turn.toolCalls) {
+        telemetry.toolCalls += 1;
         const toolOutput = await executeSingleTool(call);
         messages.push({
           role: 'tool',
@@ -1071,6 +1410,37 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
       continue;
     }
 
+    // Run Chrome WebGL + requirement reachability audit on built workspace before accepting completion!
+    if (
+      files.length > 0 &&
+      lastBuildResult?.exitCode === 0 &&
+      !dirtySinceLastBuild &&
+      (allowPreviewInspect || params.mode === 'generate')
+    ) {
+      const checkRes = await runLiveChromeAndRequirementCheck();
+      if (!firstAttemptReport) {
+        firstAttemptReport = checkRes.report;
+      }
+      const hasActionableDefect =
+        checkRes.report.deadFiles.length > 0 ||
+        checkRes.report.requirements.some(
+          (r) => r.status === 'Not implemented' || r.status === 'Partially implemented',
+        ) ||
+        (Boolean(inspectPreviewFn) && !checkRes.report.verifiedClean);
+      if (hasActionableDefect && iteration < maxIterations && !telemetry.quotaExhausted) {
+        emit({
+          type: 'phase',
+          phase: `Repairing ${checkRes.report.remainingIssues.length} detected runtime/visual/requirement defect(s)...`,
+        });
+        messages.push({ role: 'assistant', content: turn.text || 'Completed initial build.' });
+        messages.push({
+          role: 'user',
+          content: `Mist's automated Chrome WebGL & requirement verification rejected "verifiedClean" due to these REAL defects:\n- ${checkRes.report.remainingIssues.join('\n- ')}\n\nFix EVERY remaining requirement, dead/unimported file (${checkRes.report.deadFiles.join(', ') || 'none'}), sky/lighting/HUD contrast defect cleanly using \`write_files\` / \`edit_file\`, then run \`run_terminal({ "command": "build" })\` before finishing.`,
+        });
+        continue;
+      }
+    }
+
     break;
   }
 
@@ -1084,11 +1454,46 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
     files = cssAdd.files;
   }
 
+  // Re-verify sandbox build if files changed or checkpoint recovered without final build
+  if ((dirtySinceLastBuild || lastBuildResult === null) && files.length > 0) {
+    emit({ type: 'phase', phase: 'Running final sandbox build verification...' });
+    const postRecoverTerm = await executeSandboxTerminalCommand({
+      files,
+      command: 'build',
+      source: 'auto_verify',
+      runBundle: params.runBundle,
+    });
+    terminalEntries.push(postRecoverTerm);
+    emit({ type: 'terminal_output', entry: postRecoverTerm });
+    lastBuildResult = { exitCode: postRecoverTerm.exitCode, stdout: postRecoverTerm.stdout, stderr: postRecoverTerm.stderr };
+    if (postRecoverTerm.exitCode === 0) {
+      dirtySinceLastBuild = false;
+    }
+  }
+
   const buildVerified = Boolean(lastBuildResult && lastBuildResult.exitCode === 0 && !dirtySinceLastBuild);
   const buildError =
     lastBuildResult && lastBuildResult.exitCode !== 0
       ? redactSecrets(lastBuildResult.stderr || lastBuildResult.stdout)
       : undefined;
+
+  telemetry.wallClockMs = Date.now() - startedWallAt;
+  telemetry.modelExecutionMs = Math.max(0, telemetry.providerWaitMs);
+  telemetry.changedFilesCount = changedFiles.size;
+
+  const finalCheck = files.length > 0
+    ? await runLiveChromeAndRequirementCheck()
+    : {
+        report: evaluateRequirementsAndVerification({
+          prompt: params.instruction,
+          files,
+          buildVerified,
+          buildError,
+          telemetry,
+        }),
+      };
+
+  const finalVerificationReport = finalCheck.report;
 
   const activeSources = searchOutcome.status === 'performed' ? searchOutcome.sources : [];
   let cleanSummary =
@@ -1097,7 +1502,12 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
       ? `Updated ${changedFiles.size} file${changedFiles.size === 1 ? '' : 's'} (${Array.from(changedFiles).join(', ')}).`
       : 'Completed analysis.');
 
-  if (buildError && !cleanSummary.includes(buildError.slice(0, 40))) {
+  if (failureDiagnosis) {
+    cleanSummary = `${cleanSummary}\n\nInterrupt note: ${failureDiagnosis}`;
+  }
+  if (!finalVerificationReport.verifiedClean && finalVerificationReport.remainingIssues.length > 0) {
+    cleanSummary = `${cleanSummary}\n\nVerification findings (${finalVerificationReport.requirementCompleteness}): ${finalVerificationReport.remainingIssues.slice(0, 4).join(' | ')}`;
+  } else if (buildError && !cleanSummary.includes(buildError.slice(0, 40))) {
     cleanSummary = `${cleanSummary}\n\nBuild verification note: ${buildError.slice(0, 400)}`;
   }
 
@@ -1119,5 +1529,11 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
     searchOutcome,
     buildVerified,
     buildError,
+    telemetry,
+    verificationReport: finalVerificationReport,
+    firstAttemptReport: firstAttemptReport || finalVerificationReport,
+    previewInspection: lastPreviewInspection,
+    checkpointSaved: Boolean(failureDiagnosis && checkpointFiles.length > 0),
+    failureDiagnosis,
   };
 }

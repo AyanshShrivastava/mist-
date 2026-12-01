@@ -85,7 +85,71 @@ export interface PreviewHealthSnapshot {
   runtimeErrorCount: number;
   consoleErrorCount: number;
   screenshotDataUrl?: string;
-  screenshotFormat?: 'png' | 'svg';
+  screenshotFormat?: 'png' | 'jpeg' | 'svg';
+  mobileOverflowPx?: number;
+  mobileLandscapeOverflowPx?: number;
+  meanLuminance?: number;
+  nearBlackRatio?: number;
+  colorVarietyCount?: number;
+  hasCanvasAnimation?: boolean;
+  canvasFrameDelta?: number;
+  hudContrastOk?: boolean;
+  reticleCentered?: boolean;
+  clickedCtaLabel?: string | null;
+}
+
+export type RequirementVerificationStatus =
+  | 'Implemented and verified'
+  | 'Implemented but not verified'
+  | 'Partially implemented'
+  | 'Not implemented'
+  | 'Blocked by external configuration';
+
+export interface RequirementVerificationEntry {
+  id: string;
+  description: string;
+  expectedBehavior: string;
+  sourceFiles: string[];
+  testProcedure: string;
+  actualResult: string;
+  evidence: string;
+  status: RequirementVerificationStatus;
+}
+
+export interface BuilderTelemetrySummary {
+  provider: string;
+  modelId: string;
+  wallClockMs: number;
+  modelExecutionMs: number;
+  providerWaitMs: number;
+  retryWaitMs: number;
+  succeededRequests: number;
+  failedRequests: number;
+  rateLimitHits: number;
+  invalidRequestErrors: number;
+  quotaExhausted: boolean;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  toolCalls: number;
+  changedFilesCount: number;
+  compactionCount: number;
+}
+
+export interface VerificationSummaryReport {
+  buildStatus: 'passed' | 'failed';
+  runtimeStatus: 'passed' | 'failed' | 'not_run';
+  visualStatus: 'passed' | 'failed' | 'not_run';
+  functionalStatus: 'passed' | 'partially_verified' | 'failed' | 'not_run';
+  requirementCompleteness: 'complete' | 'partial' | 'incomplete';
+  securityStatus: 'passed' | 'warning' | 'failed';
+  verifiedClean: boolean;
+  remainingIssues: string[];
+  deadFiles: string[];
+  unimportedModules: string[];
+  requirements: RequirementVerificationEntry[];
+  telemetry?: BuilderTelemetrySummary;
 }
 
 export type McpAuthType = 'none' | 'bearer' | 'oauth2';
@@ -172,6 +236,8 @@ export interface ChatMessage {
   toolActivities?: AgentToolActivity[];
   terminalEntries?: TerminalLogEntry[];
   previewHealth?: PreviewHealthSnapshot;
+  verificationReport?: VerificationSummaryReport;
+  telemetry?: BuilderTelemetrySummary;
 }
 
 export interface MistProject {

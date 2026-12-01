@@ -78,6 +78,33 @@ export default function WorkspaceChatHistory({
                 </div>
               </div>
             )}
+            {msg.role === 'assistant' && msg.verificationReport && (
+              <div
+                className={`mt-2 rounded-lg border px-2.5 py-2 text-[10px] ${
+                  msg.verificationReport.verifiedClean
+                    ? 'border-emerald-200/80 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200'
+                    : 'border-amber-200/80 bg-amber-50/70 text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                  <span>
+                    {msg.verificationReport.verifiedClean
+                      ? 'Verified Clean (Build · Runtime · Visual · Functional)'
+                      : `Verification: ${msg.verificationReport.requirementCompleteness} (${msg.verificationReport.remainingIssues.length} open item${msg.verificationReport.remainingIssues.length === 1 ? '' : 's'})`}
+                  </span>
+                  <span className="font-mono text-[9px] opacity-80">
+                    B:{msg.verificationReport.buildStatus} · R:{msg.verificationReport.runtimeStatus} · V:{msg.verificationReport.visualStatus} · F:{msg.verificationReport.functionalStatus}
+                  </span>
+                </div>
+                {msg.verificationReport.remainingIssues.length > 0 && (
+                  <ul className="mt-1 space-y-0.5 text-[9px] list-disc pl-4">
+                    {msg.verificationReport.remainingIssues.slice(0, 4).map((iss, idx) => (
+                      <li key={idx} className="break-words">{iss}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {msg.role === 'assistant' && msg.searchOutcome && (
               <SearchSourcesCard outcome={msg.searchOutcome} compact />
             )}

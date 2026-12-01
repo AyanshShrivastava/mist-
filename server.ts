@@ -1,8 +1,14 @@
+import dns from 'node:dns';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createMistApp, ensureVendorRuntime } from './src/utils/mistServerApp';
+
+// Avoid Node 20 Happy Eyeballs IPv6 stalls when reaching external AI gateways on dual-stack hosts.
+dns.setDefaultResultOrder?.('ipv4first');
+net.setDefaultAutoSelectFamily?.(false);
 
 dotenv.config();
 

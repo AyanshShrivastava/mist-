@@ -9,11 +9,45 @@ import {
   type LookupFn,
 } from './serverSecurity';
 
+export type ByokErrorCategory =
+  | 'rate_limit'
+  | 'quota_exhausted'
+  | 'provider_overload'
+  | 'invalid_request'
+  | 'unsupported_model'
+  | 'auth'
+  | 'network';
+
+export interface ByokRequestTelemetry {
+  provider: string;
+  modelId: string;
+  statusCode: number;
+  attempts: number;
+  providerWaitMs: number;
+  retryWaitMs: number;
+  succeeded: boolean;
+  rateLimitHit: boolean;
+  quotaExhausted: boolean;
+  errorCategory: ByokErrorCategory | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 export class ProviderHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  category?: ByokErrorCategory;
+  telemetry?: ByokRequestTelemetry;
+  constructor(
+    status: number,
+    message: string,
+    options?: { category?: ByokErrorCategory; telemetry?: ByokRequestTelemetry },
+  ) {
     super(message);
     this.status = status;
+    this.category = options?.category;
+    this.telemetry = options?.telemetry;
   }
 }
 
@@ -105,6 +139,7 @@ export interface ByokToolCall {
     name: string;
     arguments: string;
   };
+  extra_content?: unknown;
 }
 
 export interface ByokChatMessage {
@@ -113,6 +148,7 @@ export interface ByokChatMessage {
   tool_calls?: ByokToolCall[];
   tool_call_id?: string;
   name?: string;
+  extra_content?: unknown;
 }
 
 export interface ByokToolDefinition {
@@ -139,6 +175,11 @@ export interface ByokCompletionOptions {
 export interface ByokAgentTurnOptions extends ByokCompletionOptions {
   tools?: ByokToolDefinition[];
   toolChoice?: 'auto' | 'none' | 'required';
+  maxRetries?: number;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  dedupeKey?: string;
+  enforceValidHistory?: boolean;
 }
 
 export interface ByokAgentTurnResult {
@@ -146,6 +187,8 @@ export interface ByokAgentTurnResult {
   toolCalls: ByokToolCall[];
   finishReason?: string;
   toolsUnsupported?: boolean;
+  assistantExtraContent?: unknown;
+  telemetry?: ByokRequestTelemetry;
 }
 
 function extractPartText(part: unknown): string {
@@ -270,9 +313,313 @@ export async function callByokCompletionRaw(params: ByokCompletionOptions): Prom
   return content;
 }
 
+function approximateMessageChars(msg: ByokChatMessage): number {
+  let len = typeof msg.content === 'string' ? msg.content.length : JSON.stringify(msg.content ?? '').length;
+  if (Array.isArray(msg.tool_calls)) {
+    len += JSON.stringify(msg.tool_calls).length;
+  }
+  return len + (msg.name?.length || 0);
+}
+
+function summarizeStaleToolContent(content: string | ByokMessageContentPart[] | null, toolName?: string): string {
+  const raw = typeof content === 'string' ? content : JSON.stringify(content ?? '');
+  if (raw.length <= 420) return raw;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const summaryObj: Record<string, unknown> = {
+      ok: parsed.ok ?? true,
+      compacted: true,
+      tool: toolName || 'tool',
+    };
+    if (typeof parsed.path === 'string') summaryObj.path = parsed.path;
+    if (Array.isArray(parsed.writtenPaths)) summaryObj.writtenPaths = parsed.writtenPaths;
+    if (Array.isArray(parsed.files)) summaryObj.fileCount = parsed.files.length;
+    if (typeof parsed.exitCode === 'number') summaryObj.exitCode = parsed.exitCode;
+    if (typeof parsed.error === 'string') summaryObj.error = parsed.error.slice(0, 220);
+    return JSON.stringify(summaryObj);
+  } catch {
+    return `${raw.slice(0, 260)}... [compacted ${raw.length} chars]`;
+  }
+}
+
+export function validateConversationBeforeSend(
+  messages: ByokChatMessage[],
+): { ok: true } | { ok: false; error: string } {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { ok: false, error: 'Conversation history is empty.' };
+  }
+  let openCallIds: Set<string> | null = null;
+  let openAssistantIdx = -1;
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg) {
+      return { ok: false, error: `Message at index ${i} is null or undefined.` };
+    }
+    if (msg.role === 'tool') {
+      if (!openCallIds || openCallIds.size === 0) {
+        return {
+          ok: false,
+          error: `Orphan tool response at index ${i} (${msg.name || 'unnamed'}) with no preceding assistant tool_calls turn.`,
+        };
+      }
+      if (!msg.name || !msg.name.trim()) {
+        return {
+          ok: false,
+          error: `Tool response at index ${i} has empty function name (Gemini INVALID_ARGUMENT guard).`,
+        };
+      }
+      if (msg.tool_call_id && openCallIds.has(msg.tool_call_id)) {
+        openCallIds.delete(msg.tool_call_id);
+      } else if (!msg.tool_call_id) {
+        const firstRemaining = openCallIds.values().next().value;
+        if (firstRemaining) openCallIds.delete(firstRemaining);
+      } else {
+        return {
+          ok: false,
+          error: `Tool response at index ${i} references unknown tool_call_id "${msg.tool_call_id}" (expected match from assistant at ${openAssistantIdx}).`,
+        };
+      }
+      continue;
+    }
+
+    if (openCallIds && openCallIds.size > 0) {
+      return {
+        ok: false,
+        error: `Assistant tool_calls at index ${openAssistantIdx} missing ${openCallIds.size} tool response(s) before ${msg.role} message at index ${i}.`,
+      };
+    }
+    openCallIds = null;
+
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      openAssistantIdx = i;
+      openCallIds = new Set<string>();
+      for (const tc of msg.tool_calls) {
+        if (!tc?.id || !tc?.function?.name?.trim()) {
+          return {
+            ok: false,
+            error: `Assistant tool_call at index ${i} has missing id or function.name.`,
+          };
+        }
+        openCallIds.add(tc.id);
+      }
+    }
+  }
+
+  if (openCallIds && openCallIds.size > 0) {
+    return {
+      ok: false,
+      error: `Trailing assistant tool_calls at index ${openAssistantIdx} missing ${openCallIds.size} tool response(s).`,
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Group-aware conversation compaction that NEVER splits an assistant `tool_calls`
+ * turn from its matching `tool` responses and NEVER leaves orphan `tool` messages.
+ */
+export function compactAgentMessages(
+  messages: ByokChatMessage[],
+  options?: { maxMessages?: number; maxApproxChars?: number; keepRecentGroups?: number },
+): ByokChatMessage[] {
+  const maxMessages = Math.max(4, options?.maxMessages ?? 22);
+  const maxApproxChars = Math.max(4000, options?.maxApproxChars ?? 88_000);
+  const keepRecentGroups = Math.max(1, options?.keepRecentGroups ?? 2);
+
+  if (messages.length === 0) return [];
+
+  // Preserve leading system + initial user goal turns cleanly
+  const head: ByokChatMessage[] = [];
+  let bodyStart = 0;
+  while (bodyStart < messages.length && bodyStart < 2) {
+    const m = messages[bodyStart]!;
+    if (m.role === 'system' || (m.role === 'user' && head.length <= 1)) {
+      head.push(m);
+      bodyStart += 1;
+    } else {
+      break;
+    }
+  }
+
+  const groups: ByokChatMessage[][] = [];
+  let i = bodyStart;
+  while (i < messages.length) {
+    const cur = messages[i]!;
+    if (cur.role === 'tool') {
+      // Drop orphan tool turn that lacks an owning assistant tool_calls turn
+      i += 1;
+      continue;
+    }
+    if (cur.role === 'assistant' && Array.isArray(cur.tool_calls) && cur.tool_calls.length > 0) {
+      const expectedIds = new Map<string, string>();
+      for (const tc of cur.tool_calls) {
+        if (tc?.id && tc?.function?.name?.trim()) {
+          expectedIds.set(tc.id, tc.function.name.trim());
+        }
+      }
+      const group: ByokChatMessage[] = [cur];
+      const answeredIds = new Set<string>();
+      let j = i + 1;
+      while (j < messages.length && messages[j]!.role === 'tool') {
+        const tm = messages[j]!;
+        const fallbackName = tm.tool_call_id ? expectedIds.get(tm.tool_call_id) : undefined;
+        const resolvedName = (tm.name || fallbackName || '').trim();
+        if (
+          resolvedName &&
+          tm.tool_call_id &&
+          expectedIds.has(tm.tool_call_id) &&
+          !answeredIds.has(tm.tool_call_id)
+        ) {
+          answeredIds.add(tm.tool_call_id);
+          group.push({ ...tm, name: resolvedName });
+        }
+        j += 1;
+      }
+      if (expectedIds.size > 0 && answeredIds.size === expectedIds.size) {
+        groups.push(group);
+      }
+      i = j;
+      continue;
+    }
+    groups.push([cur]);
+    i += 1;
+  }
+
+  // Pass 1: Compact verbose older tool outputs (beyond the most recent `keepRecentGroups`)
+  const compactedGroups = groups.map((group, gIdx) => {
+    const isRecent = gIdx >= groups.length - keepRecentGroups;
+    if (isRecent || group.length <= 1) return group;
+    return group.map((m) =>
+      m.role === 'tool'
+        ? { ...m, content: summarizeStaleToolContent(m.content, m.name) }
+        : m,
+    );
+  });
+
+  // Pass 2: Drop oldest complete atomic groups until both message count and char budget fit
+  const totalCount = () => head.length + compactedGroups.reduce((sum, g) => sum + g.length, 0);
+  const totalChars = () =>
+    head.reduce((s, m) => s + approximateMessageChars(m), 0) +
+    compactedGroups.reduce((s, g) => s + g.reduce((gs, m) => gs + approximateMessageChars(m), 0), 0);
+
+  while (compactedGroups.length > 1 && (totalCount() > maxMessages || totalChars() > maxApproxChars)) {
+    compactedGroups.shift();
+  }
+
+  // Pass 3: If single remaining recent group still exceeds char budget, shrink its tool outputs cleanly
+  if (totalChars() > maxApproxChars && compactedGroups.length > 0) {
+    const lastIdx = compactedGroups.length - 1;
+    compactedGroups[lastIdx] = compactedGroups[lastIdx]!.map((m) =>
+      m.role === 'tool' ? { ...m, content: summarizeStaleToolContent(m.content, m.name) } : m,
+    );
+  }
+
+  const out = [...head, ...compactedGroups.flat()];
+  const check = validateConversationBeforeSend(out);
+  if (!check.ok) {
+    throw new ProviderHttpError(400, `Cannot repair conversation history safely: ${check.error}`, {
+      category: 'invalid_request',
+    });
+  }
+  return out;
+}
+
+export function classifyByokError(status: number, bodyText: string): {
+  category: ByokErrorCategory;
+  quotaExhausted: boolean;
+  retryable: boolean;
+} {
+  const lower = (bodyText || '').toLowerCase();
+  const isQuotaExhausted =
+    status === 402 ||
+    /exceeded your current quota|billing details|insufficient_quota|limit:\s*0\b|credit balance is too low/i.test(lower);
+  if (isQuotaExhausted) {
+    return { category: 'quota_exhausted', quotaExhausted: true, retryable: false };
+  }
+  if (status === 429 || /rate limit|too many requests|requests per minute/i.test(lower)) {
+    return { category: 'rate_limit', quotaExhausted: false, retryable: true };
+  }
+  if (status === 401 || status === 403 || /invalid api key|unauthorized|permission/i.test(lower)) {
+    return { category: 'auth', quotaExhausted: false, retryable: false };
+  }
+  if (status === 404 || /no longer available|model .* not found|unknown model/i.test(lower)) {
+    return { category: 'unsupported_model', quotaExhausted: false, retryable: false };
+  }
+  if (status === 400 || status === 422) {
+    return { category: 'invalid_request', quotaExhausted: false, retryable: false };
+  }
+  if (status === 502 || status === 503 || status === 504 || /high demand|unavailable|overloaded|timed out/i.test(lower)) {
+    return { category: 'provider_overload', quotaExhausted: false, retryable: true };
+  }
+  return { category: 'network', quotaExhausted: false, retryable: status >= 500 };
+}
+
+export function parseRetryAfterMs(resp: Response): number | null {
+  const raw = resp.headers.get('retry-after')?.trim();
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+const gatewayLocks = new Map<string, Promise<unknown>>();
+const gatewayCooldownUntil = new Map<string, number>();
+const inflightTurnDedupe = new Map<string, Promise<ByokAgentTurnResult>>();
+
+async function withGatewaySchedule<T>(
+  gatewayKey: string,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<{ result: T; schedulerWaitMs: number }> {
+  const prev = gatewayLocks.get(gatewayKey) || Promise.resolve();
+  let releaseLock!: () => void;
+  const cur = new Promise<void>((r) => {
+    releaseLock = r;
+  });
+  gatewayLocks.set(gatewayKey, prev.then(() => cur));
+
+  let schedulerWaitMs = 0;
+  try {
+    await prev.catch(() => {});
+    const now = Date.now();
+    const until = gatewayCooldownUntil.get(gatewayKey) || 0;
+    if (until > now && !signal?.aborted) {
+      const waitMs = Math.min(12_000, until - now);
+      schedulerWaitMs = waitMs;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, waitMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new ProviderHttpError(499, 'Client disconnected while waiting on provider queue.'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    const result = await fn();
+    return { result, schedulerWaitMs };
+  } finally {
+    releaseLock();
+    if (gatewayLocks.get(gatewayKey) === cur) {
+      gatewayLocks.delete(gatewayKey);
+    }
+  }
+}
+
 /**
  * Executes a single OpenAI-compatible agent turn with native tool calling support,
- * falling back cleanly if the active BYOK gateway rejects `tools` or `response_format`.
+ * group-aware conversation validation, provider-aware backoff/jitter, deduplication,
+ * and structured token/timing telemetry.
  */
 export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<ByokAgentTurnResult> {
   const {
@@ -283,6 +630,11 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
     temperature = 0.25,
     maxTokens = 12288,
     timeoutMs = 90_000,
+    maxRetries = 2,
+    baseRetryDelayMs = 900,
+    maxRetryDelayMs = 12_000,
+    dedupeKey,
+    enforceValidHistory = true,
     signal,
     fetchImpl,
     skipDnsLookup,
@@ -297,182 +649,360 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
     { skipDnsLookup },
   );
 
-  const sendTurn = async (opts: {
-    limitTokens: number;
-    useJsonFormat: boolean;
-    includeTools: boolean;
-  }) => {
-    const body: Record<string, unknown> = {
-      model: config.model,
-      messages,
-      temperature,
-      max_tokens: opts.limitTokens,
+  const sanitizedMessages = enforceValidHistory ? compactAgentMessages(messages) : messages;
+  const val = validateConversationBeforeSend(sanitizedMessages);
+  if (!val.ok) {
+    throw new ProviderHttpError(400, val.error, { category: 'invalid_request' });
+  }
+
+  if (dedupeKey && inflightTurnDedupe.has(dedupeKey)) {
+    return inflightTurnDedupe.get(dedupeKey)!;
+  }
+
+  const executeTurn = async (): Promise<ByokAgentTurnResult> => {
+    const gatewayKey = `${new URL(endpoint).hostname}:${config.model}`;
+    let attempts = 0;
+    let providerWaitMs = 0;
+    let retryWaitMs = 0;
+    let rateLimitHit = false;
+    let quotaExhausted = false;
+
+    const sendTurn = async (opts: {
+      limitTokens: number;
+      useJsonFormat: boolean;
+      includeTools: boolean;
+    }) => {
+      attempts += 1;
+      const t0 = Date.now();
+      const body: Record<string, unknown> = {
+        model: config.model,
+        messages: sanitizedMessages,
+        temperature,
+        max_tokens: opts.limitTokens,
+      };
+      if (opts.includeTools && tools && tools.length > 0) {
+        body.tools = tools;
+        body.tool_choice = toolChoice;
+      } else if (opts.useJsonFormat) {
+        body.response_format = { type: 'json_object' };
+      }
+      const response = await safeFetchExternal(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        timeoutMs,
+        parentSignal: signal,
+        fetchImpl,
+        skipDnsLookup,
+      });
+      providerWaitMs += Date.now() - t0;
+      return response;
     };
-    if (opts.includeTools && tools && tools.length > 0) {
-      body.tools = tools;
-      body.tool_choice = toolChoice;
-    } else if (opts.useJsonFormat) {
-      body.response_format = { type: 'json_object' };
-    }
-    return safeFetchExternal(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      timeoutMs,
-      parentSignal: signal,
-      fetchImpl,
-      skipDnsLookup,
+
+    const sleepBackoff = async (ms: number) => {
+      retryWaitMs += ms;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new ProviderHttpError(499, 'Client disconnected during backoff wait.'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    let usedTools = Boolean(tools && tools.length > 0);
+    let toolsUnsupported = false;
+
+    const scheduled = await withGatewaySchedule(gatewayKey, signal, async () => {
+      let resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });
+
+      for (let retry = 0; retry < maxRetries && !resp.ok && !signal?.aborted; retry += 1) {
+        if (resp.status !== 429 && resp.status !== 502 && resp.status !== 503 && resp.status !== 504) {
+          break;
+        }
+        const peekBody = redactSecrets(await resp.text());
+        const classification = classifyByokError(resp.status, peekBody);
+        if (classification.quotaExhausted) {
+          quotaExhausted = true;
+          const telemetry: ByokRequestTelemetry = {
+            provider: providerLabel,
+            modelId: config.model,
+            statusCode: resp.status,
+            attempts,
+            providerWaitMs,
+            retryWaitMs,
+            succeeded: false,
+            rateLimitHit: resp.status === 429,
+            quotaExhausted: true,
+            errorCategory: 'quota_exhausted',
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+          };
+          throw new ProviderHttpError(
+            resp.status,
+            `${providerLabel} quota exhausted (${resp.status}): ${peekBody.slice(0, 320)}`,
+            { category: 'quota_exhausted', telemetry },
+          );
+        }
+        if (resp.status === 429) rateLimitHit = true;
+        const headerDelay = parseRetryAfterMs(resp);
+        const expDelay = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** retry);
+        const jitter = Math.round(Math.random() * Math.min(400, expDelay * 0.25));
+        const waitMs = Math.min(maxRetryDelayMs, (headerDelay !== null ? Math.max(headerDelay, expDelay) : expDelay) + jitter);
+        if (resp.status === 429) {
+          gatewayCooldownUntil.set(gatewayKey, Date.now() + Math.min(4000, waitMs));
+        }
+        await sleepBackoff(waitMs);
+        resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });
+      }
+
+      if (!resp.ok && resp.status === 400 && usedTools) {
+        const errText = redactSecrets(await resp.text());
+        if (/tool|function|tool_choice|unsupported|schema/i.test(errText)) {
+          usedTools = false;
+          toolsUnsupported = true;
+          resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: false });
+        } else {
+          const telemetry: ByokRequestTelemetry = {
+            provider: providerLabel,
+            modelId: config.model,
+            statusCode: 400,
+            attempts,
+            providerWaitMs,
+            retryWaitMs,
+            succeeded: false,
+            rateLimitHit,
+            quotaExhausted,
+            errorCategory: 'invalid_request',
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+          };
+          throw new ProviderHttpError(400, `${providerLabel} error (400): ${errText.slice(0, 350)}`, {
+            category: 'invalid_request',
+            telemetry,
+          });
+        }
+      }
+
+      if (!resp.ok) {
+        resp = await handleFormatOrAffordabilityRetry(
+          resp,
+          (tokens, useJson) => sendTurn({ limitTokens: tokens, useJsonFormat: useJson, includeTools: usedTools }),
+          { maxTokens, jsonMode, providerLabel },
+        );
+      }
+
+      if (!resp.ok) {
+        const errText = redactSecrets(await resp.text());
+        const classification = classifyByokError(resp.status, errText);
+        if (resp.status === 429) rateLimitHit = true;
+        if (classification.quotaExhausted) quotaExhausted = true;
+        const telemetry: ByokRequestTelemetry = {
+          provider: providerLabel,
+          modelId: config.model,
+          statusCode: resp.status,
+          attempts,
+          providerWaitMs,
+          retryWaitMs,
+          succeeded: false,
+          rateLimitHit,
+          quotaExhausted,
+          errorCategory: classification.category,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+        };
+        throw new ProviderHttpError(
+          resp.status,
+          `${providerLabel} error (${resp.status}): ${errText.slice(0, 350)}`,
+          { category: classification.category, telemetry },
+        );
+      }
+      return resp;
     });
-  };
 
-  let usedTools = Boolean(tools && tools.length > 0);
-  let toolsUnsupported = false;
-  let resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });
+    retryWaitMs += scheduled.schedulerWaitMs;
+    const resp = scheduled.result;
 
-  if (!resp.ok && (resp.status === 429 || resp.status === 503) && !signal?.aborted) {
-    const retryHeader = Number(resp.headers.get('retry-after') || '0');
-    const delayMs = retryHeader > 0 && retryHeader <= 4 ? retryHeader * 1000 : 1200;
-    await new Promise((r) => setTimeout(r, delayMs));
-    if (!signal?.aborted) {
-      resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      const rawSse = await resp.text();
+      let sseText = '';
+      let finishReason: string | undefined;
+      let usageObj: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } | undefined;
+      const toolMap = new Map<number, { id: string; name: string; args: string; extra_content?: unknown }>();
+
+      for (const line of rawSse.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payloadStr = trimmed.slice(5).trim();
+        if (!payloadStr || payloadStr === '[DONE]') continue;
+        try {
+          const chunk = JSON.parse(payloadStr) as {
+            usage?: typeof usageObj;
+            choices?: Array<{
+              finish_reason?: string;
+              delta?: {
+                content?: unknown;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  extra_content?: unknown;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+          };
+          if (chunk.usage) usageObj = chunk.usage;
+          const delta = chunk.choices?.[0]?.delta;
+          if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
+          if (delta?.content !== undefined) sseText += extractChoiceText(delta.content);
+          if (Array.isArray(delta?.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number' ? tc.index : 0;
+              const cur = toolMap.get(idx) || { id: tc.id || `call_${Date.now()}_${idx}`, name: '', args: '' };
+              if (tc.id) cur.id = tc.id;
+              if (tc.extra_content !== undefined) cur.extra_content = tc.extra_content;
+              if (tc.function?.name) cur.name += tc.function.name;
+              if (tc.function?.arguments) cur.args += tc.function.arguments;
+              toolMap.set(idx, cur);
+            }
+          }
+        } catch {
+          // Ignore partial SSE control line
+        }
+      }
+
+      const sseToolCalls: ByokToolCall[] = Array.from(toolMap.values())
+        .filter((t) => t.name.trim())
+        .map((t) => ({
+          id: t.id,
+          type: 'function',
+          function: { name: t.name.trim(), arguments: t.args || '{}' },
+          ...(t.extra_content !== undefined ? { extra_content: t.extra_content } : {}),
+        }));
+
+      if (!sseText && sseToolCalls.length === 0) {
+        throw new ProviderHttpError(502, `${providerLabel} returned an empty SSE stream.`, {
+          category: 'provider_overload',
+        });
+      }
+      return {
+        text: sseText,
+        toolCalls: sseToolCalls,
+        finishReason,
+        toolsUnsupported,
+        telemetry: {
+          provider: providerLabel,
+          modelId: config.model,
+          statusCode: 200,
+          attempts,
+          providerWaitMs,
+          retryWaitMs,
+          succeeded: true,
+          rateLimitHit,
+          quotaExhausted,
+          errorCategory: null,
+          inputTokens: usageObj?.prompt_tokens ?? 0,
+          cachedInputTokens: usageObj?.prompt_tokens_details?.cached_tokens ?? 0,
+          outputTokens: usageObj?.completion_tokens ?? 0,
+          totalTokens: usageObj?.total_tokens ?? 0,
+        },
+      };
     }
-  }
 
-  if (!resp.ok && resp.status === 400 && usedTools) {
-    const errText = redactSecrets(await resp.text());
-    if (/tool|function|tool_choice|unsupported|schema/i.test(errText)) {
-      usedTools = false;
-      toolsUnsupported = true;
-      resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: false });
-    } else {
-      throw new ProviderHttpError(400, `${providerLabel} error (400): ${errText.slice(0, 350)}`);
-    }
-  }
-
-  if (!resp.ok) {
-    resp = await handleFormatOrAffordabilityRetry(
-      resp,
-      (tokens, useJson) => sendTurn({ limitTokens: tokens, useJsonFormat: useJson, includeTools: usedTools }),
-      { maxTokens, jsonMode, providerLabel },
-    );
-  }
-
-  if (!resp.ok) {
-    const errText = redactSecrets(await resp.text());
-    throw new ProviderHttpError(
-      resp.status,
-      `${providerLabel} error (${resp.status}): ${errText.slice(0, 350)}`,
-    );
-  }
-
-  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/event-stream')) {
-    const rawSse = await resp.text();
-    let sseText = '';
-    let finishReason: string | undefined;
-    const toolMap = new Map<number, { id: string; name: string; args: string }>();
-
-    for (const line of rawSse.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const payloadStr = trimmed.slice(5).trim();
-      if (!payloadStr || payloadStr === '[DONE]') continue;
-      try {
-        const chunk = JSON.parse(payloadStr) as {
-          choices?: Array<{
-            finish_reason?: string;
-            delta?: {
-              content?: unknown;
-              tool_calls?: Array<{
-                index?: number;
-                id?: string;
-                function?: { name?: string; arguments?: string };
-              }>;
-            };
+    const data = (await resp.json()) as {
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
+      choices?: Array<{
+        finish_reason?: string;
+        message?: {
+          content?: unknown;
+          extra_content?: unknown;
+          tool_calls?: Array<{
+            id?: unknown;
+            type?: unknown;
+            extra_content?: unknown;
+            function?: { name?: unknown; arguments?: unknown };
           }>;
         };
-        const delta = chunk.choices?.[0]?.delta;
-        if (chunk.choices?.[0]?.finish_reason) {
-          finishReason = chunk.choices[0].finish_reason;
-        }
-        if (delta?.content !== undefined) {
-          sseText += extractChoiceText(delta.content);
-        }
-        if (Array.isArray(delta?.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
-            const cur = toolMap.get(idx) || { id: tc.id || `call_${Date.now()}_${idx}`, name: '', args: '' };
-            if (tc.id) cur.id = tc.id;
-            if (tc.function?.name) cur.name += tc.function.name;
-            if (tc.function?.arguments) cur.args += tc.function.arguments;
-            toolMap.set(idx, cur);
-          }
-        }
-      } catch {
-        // Ignore partial SSE control line
-      }
-    }
+      }>;
+    };
 
-    const sseToolCalls: ByokToolCall[] = Array.from(toolMap.values())
-      .filter((t) => t.name.trim())
-      .map((t) => ({
-        id: t.id,
+    const choice = data.choices?.[0];
+    const rawCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+    const toolCalls: ByokToolCall[] = rawCalls
+      .filter((tc) => tc && typeof tc.function?.name === 'string' && tc.function.name.trim())
+      .map((tc, idx) => ({
+        id: typeof tc.id === 'string' && tc.id.trim() ? tc.id : `call_${Date.now()}_${idx}`,
         type: 'function',
-        function: { name: t.name.trim(), arguments: t.args || '{}' },
+        function: {
+          name: String(tc.function!.name).trim(),
+          arguments:
+            typeof tc.function?.arguments === 'string'
+              ? tc.function.arguments
+              : JSON.stringify(tc.function?.arguments ?? {}),
+        },
+        ...(tc.extra_content !== undefined ? { extra_content: tc.extra_content } : {}),
       }));
 
-    if (!sseText && sseToolCalls.length === 0) {
-      throw new ProviderHttpError(502, `${providerLabel} returned an empty SSE stream.`);
+    const text = extractChoiceText(choice?.message?.content);
+    if (!text && toolCalls.length === 0) {
+      throw new ProviderHttpError(502, `${providerLabel} returned an empty response.`, {
+        category: 'provider_overload',
+      });
     }
+
     return {
-      text: sseText,
-      toolCalls: sseToolCalls,
-      finishReason,
+      text,
+      toolCalls,
+      finishReason: choice?.finish_reason,
       toolsUnsupported,
-    };
-  }
-
-  const data = (await resp.json()) as {
-    choices?: Array<{
-      finish_reason?: string;
-      message?: {
-        content?: unknown;
-        tool_calls?: Array<{
-          id?: unknown;
-          type?: unknown;
-          function?: { name?: unknown; arguments?: unknown };
-        }>;
-      };
-    }>;
-  };
-
-  const choice = data.choices?.[0];
-  const rawCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
-  const toolCalls: ByokToolCall[] = rawCalls
-    .filter((tc) => tc && typeof tc.function?.name === 'string' && tc.function.name.trim())
-    .map((tc, idx) => ({
-      id: typeof tc.id === 'string' && tc.id.trim() ? tc.id : `call_${Date.now()}_${idx}`,
-      type: 'function',
-      function: {
-        name: String(tc.function!.name).trim(),
-        arguments:
-          typeof tc.function?.arguments === 'string'
-            ? tc.function.arguments
-            : JSON.stringify(tc.function?.arguments ?? {}),
+      ...(choice?.message?.extra_content !== undefined
+        ? { assistantExtraContent: choice.message.extra_content }
+        : {}),
+      telemetry: {
+        provider: providerLabel,
+        modelId: config.model,
+        statusCode: 200,
+        attempts,
+        providerWaitMs,
+        retryWaitMs,
+        succeeded: true,
+        rateLimitHit,
+        quotaExhausted,
+        errorCategory: null,
+        inputTokens: data.usage?.prompt_tokens ?? 0,
+        cachedInputTokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        outputTokens: data.usage?.completion_tokens ?? 0,
+        totalTokens: data.usage?.total_tokens ?? 0,
       },
-    }));
-
-  const text = extractChoiceText(choice?.message?.content);
-  if (!text && toolCalls.length === 0) {
-    throw new ProviderHttpError(502, `${providerLabel} returned an empty response.`);
-  }
-
-  return {
-    text,
-    toolCalls,
-    finishReason: choice?.finish_reason,
-    toolsUnsupported,
+    };
   };
+
+  if (dedupeKey) {
+    const p = executeTurn().finally(() => {
+      if (inflightTurnDedupe.get(dedupeKey) === p) {
+        inflightTurnDedupe.delete(dedupeKey);
+      }
+    });
+    inflightTurnDedupe.set(dedupeKey, p);
+    return p;
+  }
+  return executeTurn();
 }
 
 export interface StreamByokOptions extends ByokCompletionOptions {

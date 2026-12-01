@@ -18,9 +18,14 @@ const LINKED_SANDBOX_PACKAGES = [
   'react-dom',
   'lucide-react',
   'three',
+  'motion',
+  'express',
   '@types/react',
   '@types/react-dom',
   '@types/three',
+  '@types/express',
+  '@types/node',
+  'undici-types',
 ];
 
 export interface SandboxExecutionResult extends TerminalLogEntry {
@@ -112,8 +117,9 @@ export async function withProjectSandbox<T>(
         noEmit: true,
         isolatedModules: true,
         lib: ['ES2022', 'DOM', 'DOM.Iterable'],
+        ...(fs.existsSync(path.join(sandboxDir, 'node_modules/@types/node')) ? { types: ['node'] } : {}),
       },
-      include: ['src/**/*', '*.ts', '*.tsx'],
+      include: ['src/**/*', 'server/**/*', 'shared/**/*', '*.ts', '*.tsx'],
     };
     fs.writeFileSync(path.join(sandboxDir, 'tsconfig.json'), JSON.stringify(tsconfig, null, 2), 'utf8');
 

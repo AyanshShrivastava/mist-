@@ -1,5 +1,7 @@
 import express, { type Express } from 'express';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import * as esbuild from 'esbuild';
@@ -145,6 +147,9 @@ import {
   type NotificationPayload,
   type WebPushSubscription,
 } from './notificationService';
+import { evaluateRequirementsAndVerification } from './mistBuilderIntelligence';
+import { runSandboxTypecheck } from './mistSandboxRunner';
+import type { PreviewInspectionResult } from './previewInspector';
 
 const require = createRequire(import.meta.url);
 
@@ -152,18 +157,31 @@ const require = createRequire(import.meta.url);
 let cachedVendorBundle: string | null = null;
 let reactExportNames: string[] = [];
 let lucideExportNames: string[] = [];
+let motionExportNames: string[] = [];
+
+const JS_RESERVED = new Set([
+  'default', '__esModule', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'debugger', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally',
+  'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'null', 'return',
+  'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void',
+  'while', 'with', 'await', 'let', 'static', 'yield',
+]);
 
 export async function ensureVendorRuntime(): Promise<string> {
   if (cachedVendorBundle) return cachedVendorBundle;
 
   const reactMod = require('react');
   const lucideMod = require('lucide-react');
+  const motionMod = require('motion/react');
 
   reactExportNames = Object.keys(reactMod).filter(
-    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && k !== 'default' && k !== '__esModule',
+    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !JS_RESERVED.has(k),
   );
   lucideExportNames = Object.keys(lucideMod).filter(
-    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && k !== 'default' && k !== '__esModule',
+    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !JS_RESERVED.has(k),
+  );
+  motionExportNames = Object.keys(motionMod).filter(
+    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !JS_RESERVED.has(k),
   );
 
   const entrySource = `
@@ -171,7 +189,8 @@ export async function ensureVendorRuntime(): Promise<string> {
     import * as ReactDOMClient from 'react-dom/client';
     import * as jsxRuntime from 'react/jsx-runtime';
     import * as LucideReact from 'lucide-react';
-    window.__MIST_VENDOR__ = { React, ReactDOMClient, jsxRuntime, LucideReact };
+    import * as MotionReact from 'motion/react';
+    window.__MIST_VENDOR__ = { React, ReactDOMClient, jsxRuntime, LucideReact, MotionReact };
   `;
 
   const result = await esbuild.build({
@@ -786,6 +805,10 @@ export async function bundleProjectToHtml(params: {
         path: 'lucide-react',
         namespace: 'mist-vendor',
       }));
+      build.onResolve({ filter: /^(motion\/react|motion|framer-motion)$/ }, () => ({
+        path: 'motion/react',
+        namespace: 'mist-vendor',
+      }));
 
       build.onResolve({ filter: /^three(\/.*)?$/ }, (args) => {
         const resolved = resolveThreeModulePath(args.path);
@@ -887,6 +910,15 @@ export async function bundleProjectToHtml(params: {
             .map((k) => `export const ${k} = LR["${k}"] || FallbackIcon;`)
             .join('\n');
           return { contents: `${lucideHeader}\n${icons}`, loader: 'js' };
+        }
+        if (args.path === 'motion/react') {
+          const motionNamed = motionExportNames
+            .map((k) => `export const ${k} = window.__MIST_VENDOR__.MotionReact["${k}"];`)
+            .join('\n');
+          return {
+            contents: `const M = window.__MIST_VENDOR__.MotionReact;\nexport default M;\n${motionNamed}`,
+            loader: 'js',
+          };
         }
         return { contents: '', loader: 'js' };
       });
@@ -1320,6 +1352,11 @@ export interface MistAppDeps {
   renderRateLimitMax?: number;
   rateLimitAdapter?: SharedRateLimitAdapter;
   renderFetchImpl?: typeof fetch;
+  enablePreviewInspection?: boolean;
+  inspectPreviewImpl?: (
+    html: string,
+    opts?: { waitMs?: number; clickSelector?: string },
+  ) => Promise<PreviewInspectionResult>;
 }
 
 function resolveAdminStore(depsStore?: AdminDatabaseOperations): AdminDatabaseOperations {
@@ -1365,6 +1402,9 @@ function resolveR2Store(depsStore?: R2StorageOperations): R2StorageOperations {
 }
 
 export function createMistApp(deps: MistAppDeps = {}): Express {
+  // Prevent Node 20 Happy Eyeballs IPv6 connect hangs on external LLM endpoints (e.g. Gemini BYOK).
+  dns.setDefaultResultOrder?.('ipv4first');
+  net.setDefaultAutoSelectFamily?.(false);
   const app = express();
 
   const publishBaseUrl = deps.publishBaseUrl ?? process.env.PUBLISH_BASE_URL?.trim();
@@ -1721,6 +1761,57 @@ Return JSON: { "content": "..." }`;
         res.json(result);
       } catch (err) {
         sendSecurityErrorResponse(res, err, 500);
+      }
+    },
+  );
+
+  app.post(
+    '/api/verify',
+    requireVerifiedAuth,
+    bundleRateLimiter,
+    createBodySizeLimitMiddleware(BODY_LIMITS.BUNDLE, 'Workspace verify request'),
+    async (req, res) => {
+      try {
+        const { files, title, prompt, runChrome } = req.body as {
+          files: ProjectFile[];
+          title?: string;
+          prompt?: string;
+          runChrome?: boolean;
+        };
+        const validatedFiles = validateProjectFilesPayload(files);
+        const [tsRes, bundleRes] = await Promise.all([
+          runSandboxTypecheck(validatedFiles),
+          bundleProjectToHtml({
+            files: validatedFiles,
+            title: (title || 'Mist Preview').slice(0, 120),
+            includeInspector: false,
+            enableAppAi: false,
+            standaloneExport: true,
+          }),
+        ]);
+        const buildOk = tsRes.ok && !bundleRes.bundleError;
+        const typecheckErrors = tsRes.stderr
+          ? tsRes.stderr.split('\n').filter((l) => l.trim()).slice(0, 30)
+          : [];
+        const verificationReport = evaluateRequirementsAndVerification({
+          prompt: prompt || title || '',
+          files: validatedFiles,
+          buildVerified: buildOk,
+          buildError: bundleRes.bundleError || (!tsRes.ok ? tsRes.stderr || tsRes.stdout : undefined),
+          typecheckErrors,
+        });
+        res.json({
+          ok: buildOk && verificationReport.verifiedClean,
+          buildOk,
+          bundleError: bundleRes.bundleError,
+          typecheckOk: tsRes.ok,
+          typecheckErrors,
+          durationMs: tsRes.durationMs,
+          runChromeRequested: Boolean(runChrome),
+          verificationReport,
+        });
+      } catch (err) {
+        sendSecurityErrorResponse(res, err, 400);
       }
     },
   );
@@ -3458,6 +3549,8 @@ Return JSON: { "content": "..." }`;
       previewConsoleEntries: params.previewConsoleEntries,
       previewHealth: params.previewHealth,
       runBundle: runSandboxBundleCheck,
+      enablePreviewInspection: deps.enablePreviewInspection,
+      inspectPreviewImpl: deps.inspectPreviewImpl,
       signal: params.signal,
       aiFetchImpl,
       searchFetchImpl,
@@ -3487,6 +3580,12 @@ Return JSON: { "content": "..." }`;
       searchOutcome: agentResult.searchOutcome,
       buildVerified: agentResult.buildVerified,
       buildError: agentResult.buildError,
+      telemetry: agentResult.telemetry,
+      verificationReport: agentResult.verificationReport,
+      firstAttemptReport: agentResult.firstAttemptReport,
+      previewInspection: agentResult.previewInspection,
+      checkpointSaved: agentResult.checkpointSaved,
+      failureDiagnosis: agentResult.failureDiagnosis,
     };
   }
 
@@ -3557,10 +3656,14 @@ Return JSON: { "content": "..." }`;
 
         clearIncident(config.provider, config.model);
         if (req.authUser?.uid) {
+          const isClean = Boolean(finalized.verificationReport?.verifiedClean);
+          const remainingCount = finalized.verificationReport?.remainingIssues?.length || 0;
           notificationService
             .sendNotificationToUser(req.authUser.uid, {
-              title: 'Build Finished ✨',
-              body: `"${finalized.projectName || 'Website'}" built and verified!`,
+              title: isClean ? 'Build Verified ✨' : 'Build Finished (Needs Attention)',
+              body: isClean
+                ? `"${finalized.projectName || 'Website'}" built and passed all checks!`
+                : `"${finalized.projectName || 'Website'}" built cleanly, with ${remainingCount} remaining verification item(s).`,
               data: { url: '/' },
               tag: 'generation-complete',
             })

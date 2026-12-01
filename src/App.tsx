@@ -10,6 +10,7 @@ import type {
   AgentToolActivity,
   AiProviderConfig,
   AiStreamProgress,
+  BuilderTelemetrySummary,
   DeploymentRecord,
   McpApprovalRequest,
   MistProject,
@@ -20,6 +21,7 @@ import type {
   SelectedVisualElement,
   StudioSettings,
   TerminalLogEntry,
+  VerificationSummaryReport,
   WebSearchConfig,
   WebSearchOutcome,
   WebSearchSource,
@@ -738,10 +740,16 @@ export default function App() {
           files?: Array<{ path: string; language?: ProjectFile['language']; content: string }>;
           toolActivities?: AgentToolActivity[];
           terminalEntries?: TerminalLogEntry[];
+          verificationReport?: VerificationSummaryReport;
+          telemetry?: BuilderTelemetrySummary;
         } | null = null;
 
-        // Try direct browser-to-Gemini connection first to eliminate server load
-        if (canUseDirectClient(cfg)) {
+        const requiresServerAgenticPipeline = /\b(3d|three\.?js|shooter|multiplayer|server|backend|database|physics|bots?|game|mobile)\b/i.test(
+          prompt,
+        );
+
+        // Simple static UI prompts may try direct client generation; complex apps use the server agent + Chrome/tsc pipeline.
+        if (canUseDirectClient(cfg) && !requiresServerAgenticPipeline) {
           try {
             data = await executeDirectGenerate({
               prompt,
@@ -863,6 +871,8 @@ export default function App() {
               searchOutcome: data.searchOutcome,
               toolActivities: data.toolActivities,
               terminalEntries: data.terminalEntries,
+              verificationReport: data.verificationReport,
+              telemetry: data.telemetry,
             },
           ],
         };
@@ -1274,6 +1284,8 @@ export default function App() {
         changedFiles?: string[];
         toolActivities?: AgentToolActivity[];
         terminalEntries?: TerminalLogEntry[];
+        verificationReport?: VerificationSummaryReport;
+        telemetry?: BuilderTelemetrySummary;
       };
 
       if (!Array.isArray(data.files) && !Array.isArray(data.allFiles)) {
@@ -1313,6 +1325,8 @@ export default function App() {
             searchOutcome: data.searchOutcome,
             toolActivities: data.toolActivities,
             terminalEntries: data.terminalEntries,
+            verificationReport: data.verificationReport,
+            telemetry: data.telemetry,
           },
         ],
       }));
@@ -1468,6 +1482,8 @@ export default function App() {
         changedFiles?: string[];
         toolActivities?: AgentToolActivity[];
         terminalEntries?: TerminalLogEntry[];
+        verificationReport?: VerificationSummaryReport;
+        telemetry?: BuilderTelemetrySummary;
       };
 
       const changedPaths =
