@@ -713,6 +713,7 @@ export async function bundleProjectToHtml(params: {
   includeInspector?: boolean;
   enableAppAi?: boolean;
   standaloneExport?: boolean;
+  inlineVendorRuntime?: boolean;
 }): Promise<{ html: string; bundleError?: string }> {
   const vendorBundle = await ensureVendorRuntime();
 
@@ -753,6 +754,21 @@ export async function bundleProjectToHtml(params: {
       }
       static getDerivedStateFromError(error) {
         return { error };
+      }
+      componentDidCatch(error, info) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({
+              type: 'MIST_PREVIEW_LOG',
+              payload: {
+                level: 'runtime_error',
+                message: 'React ErrorBoundary: ' + String(error?.message || error),
+                stack: info?.componentStack ? String(info.componentStack).slice(0, 600) : undefined,
+                timestamp: new Date().toISOString()
+              }
+            }, '*');
+          }
+        } catch (_) {}
       }
       render() {
         if (this.state.error) {
@@ -929,8 +945,11 @@ export async function bundleProjectToHtml(params: {
       }));
 
       build.onLoad({ filter: /.*/, namespace: 'mist-missing' }, (args) => ({
-        contents: `export default function MissingModule() { return null; } /* Missing: ${args.path} */`,
-        loader: 'js',
+        errors: [
+          {
+            text: `Unresolved module "${args.path}". Create the local file in src/ or use only built-in libraries (react, react-dom/client, lucide-react, motion/react, three, three/addons/*).`,
+          },
+        ],
       }));
 
       build.onLoad({ filter: /.*/, namespace: 'mist-fs' }, (args) => {
@@ -975,20 +994,47 @@ export async function bundleProjectToHtml(params: {
     `;
   }
 
-  let compiledTwCss = '';
-  try {
-    const twCompiler = await getTailwindCompiler();
-    const candidates = extractTailwindCandidates(params.files);
-    compiledTwCss = twCompiler.build(candidates);
-  } catch {
-    compiledTwCss = '';
-  }
+  const cssFiles = params.files.filter((f) => f.language === 'css' || f.path.toLowerCase().endsWith('.css'));
+  const rawProjectCss = cssFiles
+    .map((f) =>
+      f.content
+        .replace(/@import\s+["']tailwindcss(?:\/[^"']*)?["'];?/gi, '')
+        .replace(/<\/style/gi, '<\\/style'),
+    )
+    .join('\n');
 
-  const customCss = params.files
-    .filter((f) => f.language === 'css')
-    .map((f) => f.content.replace(/@import\s+["']tailwindcss["'];?/g, ''))
-    .join('\n')
-    .replace(/<\/style/gi, '<\\/style');
+  let compiledTwCss = '';
+  let customCss = rawProjectCss;
+  try {
+    const candidates = extractTailwindCandidates(params.files);
+    if (/@apply|@theme|@custom-variant|@layer/i.test(rawProjectCss)) {
+      const twDir = path.resolve(process.cwd(), 'node_modules/tailwindcss');
+      const baseCss = fs.readFileSync(path.join(twDir, 'index.css'), 'utf8');
+      const customCompiler = await compileTailwind(`${baseCss}\n${rawProjectCss}`, {
+        loadStylesheet: async (id, base) => {
+          const candidate = path.resolve(twDir, id);
+          if (fs.existsSync(candidate)) {
+            return { path: candidate, base, content: fs.readFileSync(candidate, 'utf8') };
+          }
+          return { path: id, base, content: '' };
+        },
+      });
+      compiledTwCss = customCompiler.build(candidates);
+      // Avoid leaking raw @apply rules into standalone <style>; Tailwind compiled them above.
+      customCss = rawProjectCss.replace(/@apply\s+[^;{}]+;/gi, '');
+    } else {
+      const twCompiler = await getTailwindCompiler();
+      compiledTwCss = twCompiler.build(candidates);
+    }
+  } catch {
+    try {
+      const twCompiler = await getTailwindCompiler();
+      compiledTwCss = twCompiler.build(extractTailwindCandidates(params.files));
+    } catch {
+      compiledTwCss = '';
+    }
+    customCss = rawProjectCss.replace(/@apply\s+[^;{}]+;/gi, '');
+  }
 
   const safeTitle = String(params.title || 'Mist App')
     .replace(/&/g, '&amp;')
@@ -998,7 +1044,8 @@ export async function bundleProjectToHtml(params: {
     .replace(/'/g, '&#39;');
   const isStandaloneExport = Boolean(params.standaloneExport);
   const initialAppAiEnabled = isStandaloneExport ? false : Boolean(params.enableAppAi);
-  const inlineVendorScript = Boolean(params.includeInspector) || isStandaloneExport;
+  const inlineVendorScript =
+    Boolean(params.inlineVendorRuntime) || Boolean(params.includeInspector) || isStandaloneExport;
   const includeInspector = isStandaloneExport ? false : Boolean(params.includeInspector);
 
   // Runtime sandbox compatibility (isolated storage shim inside opaque srcDoc without allow-same-origin,
@@ -1085,7 +1132,7 @@ export async function bundleProjectToHtml(params: {
             try { bodyObj = JSON.parse(init.body); } catch (_) {}
           }
           return relayAppAiViaParent(bodyObj).then(function(res) {
-            return new Response(JSON.stringify({ text: res.text, provider: res.provider, model: res.model }), {
+            return new Response(JSON.stringify({ text: res.text, response: res.text, content: res.text, reply: res.text, provider: res.provider, model: res.model }), {
               status: 200,
               headers: { 'Content-Type': 'application/json' }
             });
@@ -1488,6 +1535,7 @@ export function createMistApp(deps: MistAppDeps = {}): Express {
       title: 'Mist Verification',
       includeInspector: false,
       enableAppAi: false,
+      inlineVendorRuntime: true,
     });
     return {
       html: bundled.html,
@@ -3548,7 +3596,16 @@ Return JSON: { "content": "..." }`;
         : undefined,
       previewConsoleEntries: params.previewConsoleEntries,
       previewHealth: params.previewHealth,
-      runBundle: runSandboxBundleCheck,
+      runBundle: async (bundleFiles) => {
+        const bundled = await bundleProjectToHtml({
+          files: bundleFiles,
+          title: params.projectName || 'Mist Verification',
+          includeInspector: false,
+          enableAppAi: params.enableAppAi,
+          inlineVendorRuntime: true,
+        });
+        return { html: bundled.html, bundleError: bundled.bundleError ?? null };
+      },
       enablePreviewInspection: deps.enablePreviewInspection,
       inspectPreviewImpl: deps.inspectPreviewImpl,
       signal: params.signal,
@@ -4306,6 +4363,9 @@ Return JSON: { "content": "..." }`;
         clearIncident(config.provider, config.model);
         res.json({
           text,
+          response: text,
+          content: text,
+          reply: text,
           provider: config.name || config.provider,
           model: config.model,
         });

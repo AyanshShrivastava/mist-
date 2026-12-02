@@ -343,3 +343,141 @@ export default function App() {
   assert.equal(mpEntry?.status, 'Implemented but not verified');
   assert.equal(mpUnverified.verifiedClean, false);
 });
+
+test('Part 7/8: bundler fails closed on missing imports, byokClient strips rejected images, and verifier catches 2D/AI/3D-ground/overlap bugs', async () => {
+  // 1. Unresolved import must produce bundleError instead of silent null module
+  const badImportBundle = await bundleProjectToHtml({
+    files: [
+      { id: '1', path: 'src/App.tsx', language: 'tsx', content: `import Ghost from './doesNotExist'; export default function App(){ return <Ghost/>; }` },
+      { id: '2', path: 'src/index.css', language: 'css', content: '@import "tailwindcss";\n' },
+    ],
+    title: 'Bad Import',
+    includeInspector: false,
+    standaloneExport: true,
+  });
+  assert.ok(badImportBundle.bundleError && badImportBundle.bundleError.includes('doesNotExist'));
+
+  // 2. Non-vision model rejecting multimodal image_url part falls back to text-only cleanly
+  let imgCalls = 0;
+  const fallbackTurn = await callByokAgentTurn({
+    config: { provider: 'custom', name: 'TextOnly', baseUrl: 'https://openrouter.ai/api/v1', model: 'text-only', apiKey: 'sk-test' },
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Inspect screenshot' },
+          { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAAA', detail: 'high' } },
+        ],
+      },
+    ],
+    skipDnsLookup: true,
+    fetchImpl: (async (_u, init) => {
+      imgCalls += 1;
+      const bodyStr = String(init?.body || '');
+      if (imgCalls === 1 && bodyStr.includes('image_url')) {
+        return new Response('Image input unsupported for this model', { status: 400 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Repaired in text mode' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(imgCalls, 2);
+  assert.equal(fallbackTurn.text, 'Repaired in text mode');
+
+  // 3. 3D scene missing ground plane / floating in uniform sky must fail visual & functional checks
+  const floatingRocks = evaluateRequirementsAndVerification({
+    prompt: 'Build 3D outdoor tactical shooter with map',
+    files: [
+      {
+        id: 'a',
+        path: 'src/App.tsx',
+        language: 'tsx',
+        content: `import * as THREE from 'three';\nnew THREE.PerspectiveCamera();\nnew THREE.DirectionalLight(); new THREE.HemisphereLight();`,
+      },
+    ],
+    buildVerified: true,
+    previewHealth: {
+      capturedAt: new Date().toISOString(),
+      rootHtmlLength: 400,
+      textLength: 40,
+      elementCount: 12,
+      canvasCount: 1,
+      horizontalOverflowPx: 0,
+      mobileLandscapeOverflowPx: 0,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      brokenImages: 0,
+      runtimeErrorCount: 0,
+      consoleErrorCount: 0,
+      meanLuminance: 185,
+      nearBlackRatio: 0,
+      hudContrastOk: true,
+      reticleCentered: true,
+    },
+    interactiveGameplay: {
+      skyMeanLuminance: 190,
+      bottomMeanLuminance: 189,
+      bottomColorVariety: 1,
+      centerColorVariety: 2,
+      centerUniformRatio: 0.85,
+      mobileOverlapCount: 1,
+      mobileOverlaps: ['FIRE vs 30/30'],
+    },
+  });
+  assert.equal(floatingRocks.verifiedClean, false);
+  assert.equal(floatingRocks.visualStatus, 'failed');
+  assert.ok(floatingRocks.remainingIssues.some((x) => /missing a visible ground/i.test(x)));
+
+  // 4. ChatGPT clone missing /api/app-ai or prompting user for API key must fail cleanly
+  const badAiChat = evaluateRequirementsAndVerification({
+    prompt: 'Build me a ChatGPT / Gemini AI chat app with threads',
+    files: [{ id: 'a', path: 'src/App.tsx', language: 'tsx', content: `export default function App() { return <div>Enter your API key</div>; }` }],
+    buildVerified: true,
+  });
+  assert.equal(badAiChat.verifiedClean, false);
+  assert.ok(badAiChat.requirements.some((r) => r.id === 'interactive_ai_app' && r.status !== 'Implemented and verified'));
+
+  // 5. 2D Canvas runner with active canvas loop, input delta, and 0 overlaps passes cleanly
+  const good2d = evaluateRequirementsAndVerification({
+    prompt: 'Build a 2D canvas neon runner arcade game',
+    files: [
+      {
+        id: 'a',
+        path: 'src/App.tsx',
+        language: 'tsx',
+        content: `import React, { useEffect, useRef } from 'react';
+export default function App() {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    window.addEventListener('keydown', () => {});
+    const step = () => requestAnimationFrame(step);
+    step();
+  }, []);
+  return <canvas ref={ref} />;
+}`,
+      },
+    ],
+    buildVerified: true,
+    previewHealth: {
+      capturedAt: new Date().toISOString(),
+      rootHtmlLength: 200,
+      textLength: 45,
+      elementCount: 6,
+      canvasCount: 1,
+      horizontalOverflowPx: 0,
+      mobileLandscapeOverflowPx: 0,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      brokenImages: 0,
+      runtimeErrorCount: 0,
+      consoleErrorCount: 0,
+    },
+    interactiveGameplay: {
+      canvasFrameDeltaAfterInput: 220,
+      mobileOverlapCount: 0,
+    },
+  });
+  assert.equal(good2d.verifiedClean, true);
+});

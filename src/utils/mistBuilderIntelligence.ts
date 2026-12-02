@@ -12,6 +12,8 @@ import { normalizeProjectFilePath, resolveAppEntryPath } from './projectOps';
 export interface PromptIntentProfile {
   domain: 'game_3d' | 'game_2d' | 'fullstack_app' | 'frontend_app';
   wants3d: boolean;
+  wants2dCanvas: boolean;
+  wantsAppAi: boolean;
   wantsDaylightEnvironment: boolean;
   wantsNightTheme: boolean;
   wantsMultiplayer: boolean;
@@ -35,6 +37,16 @@ export function classifyPromptIntent(prompt: string, files: ProjectFile[] = []):
       /\bfrom\s+["']three["']|\bthree\./i.test(joinedCode)) &&
     !/\b2d\b/.test(p);
 
+  const wants2dCanvas =
+    !wants3d &&
+    /\b(2d|canvas|subway\s+surfer|runner|platformer|arcade|snake|tetris|pong|breakout|drawing|whiteboard|paint|sketch|particles?)\b/i.test(
+      p,
+    );
+
+  const wantsAppAi = /\b(chatgpt|claude|gemini|ai\s*(assistant|chat|copilot|tutor|writer|companion|app)|chatbot|llm|conversational\s+ai|prompt\s+studio)\b/i.test(
+    p,
+  );
+
   const wantsDaylightEnvironment =
     !explicitNight &&
     (wants3d && /\b(realistic|environment|environments|terrain|outdoor|map|maps|tactical|forest|city|town|arena)\b/i.test(p));
@@ -53,12 +65,14 @@ export function classifyPromptIntent(prompt: string, files: ProjectFile[] = []):
 
   let domain: PromptIntentProfile['domain'] = 'frontend_app';
   if (wants3d) domain = 'game_3d';
-  else if (/\b2d|canvas\s+game|platformer|arcade|runner|snake|tetris\b/i.test(p)) domain = 'game_2d';
+  else if (wants2dCanvas) domain = 'game_2d';
   else if (wantsMultiplayer || /\b(express|database|postgres|sqlite|crud|rest\s+api|auth)\b/i.test(p)) domain = 'fullstack_app';
 
   return {
     domain,
     wants3d,
+    wants2dCanvas,
+    wantsAppAi,
     wantsDaylightEnvironment,
     wantsNightTheme: explicitNight,
     wantsMultiplayer,
@@ -155,7 +169,7 @@ export function analyzeReachabilityGraph(files: ProjectFile[]): {
   const seeds: string[] = [];
   const appEntry = resolveAppEntryPath(normalized);
   if (appEntry) seeds.push(normalizeProjectFilePath(appEntry));
-  for (const maybeSeed of ['src/main.tsx', 'src/main.ts', 'src/index.css', 'index.html']) {
+  for (const maybeSeed of ['src/main.tsx', 'src/main.ts', 'src/index.tsx', 'src/index.ts', 'src/index.css', 'index.html']) {
     const hit = pathLookup.get(maybeSeed);
     if (hit && !seeds.includes(hit)) seeds.push(hit);
   }
@@ -200,7 +214,9 @@ export function analyzeReachabilityGraph(files: ProjectFile[]): {
 
   const deadCodeFiles = normalized
     .filter((f) => /\.(ts|tsx|js|jsx)$/i.test(f.path))
+    .filter((f) => !/\.d\.ts$/i.test(f.path))
     .filter((f) => !/\.test\./i.test(f.path))
+    .filter((f) => !/^(?:vite|tailwind|postcss|eslint|vitest|jest)\.config\.[a-z]+$/i.test(f.path))
     .filter((f) => !reachableClientFiles.has(f.path) && !serverReachable.has(f.path))
     .map((f) => f.path);
 
@@ -291,6 +307,23 @@ export interface RequirementEvaluationInput {
     mobileLandscapeOverflowPx?: number;
     canvasFrameDeltaAfterInput?: number;
     hudVisible?: boolean;
+    hudContrastOk?: boolean;
+    reticleCentered?: boolean;
+    skyVisible?: boolean;
+    meanLuminance?: number;
+    nearBlackRatio?: number;
+    skyMeanLuminance?: number;
+    centerColorVariety?: number;
+    centerUniformRatio?: number;
+    bottomMeanLuminance?: number;
+    bottomColorVariety?: number;
+    mobileOverlapCount?: number;
+    mobileOverlaps?: string[];
+    domInteractionChanged?: boolean;
+    interactiveControlCount?: number;
+    errorBoundaryTriggered?: boolean;
+    apiKeyPromptDetected?: boolean;
+    appAiExposed?: boolean;
     hudTextBefore?: string;
     hudTextAfter?: string;
     mouseLookResponsive?: boolean;
@@ -343,6 +376,24 @@ export function evaluateRequirementsAndVerification(
         (ph?.meanLuminance !== undefined && ph.meanLuminance >= 48 && (ph.nearBlackRatio ?? 1) < 0.55));
     const darkSkyViolation = intent.wantsDaylightEnvironment && !hasDaylightSky;
 
+    const missingGroundPlane = Boolean(
+      ig &&
+        typeof ig.bottomColorVariety === 'number' &&
+        typeof ig.skyMeanLuminance === 'number' &&
+        typeof ig.bottomMeanLuminance === 'number' &&
+        ig.bottomColorVariety <= 2 &&
+        Math.abs(ig.bottomMeanLuminance - ig.skyMeanLuminance) < 8 &&
+        (ph?.canvasCount ?? 0) > 0,
+    );
+    const flatWallBlocked = Boolean(
+      ig &&
+        typeof ig.centerUniformRatio === 'number' &&
+        typeof ig.centerColorVariety === 'number' &&
+        ig.centerUniformRatio >= 0.94 &&
+        ig.centerColorVariety <= 2 &&
+        (ph?.canvasCount ?? 0) > 0,
+    );
+
     const envFiles = allPaths.filter((p) => /map|texture|sky|terrain|world|app\.tsx/i.test(p));
     let status: RequirementVerificationStatus = 'Not implemented';
     let actual = 'Missing PerspectiveCamera 3D environment.';
@@ -350,6 +401,14 @@ export function evaluateRequirementsAndVerification(
       if (darkSkyViolation || (ph && ph.nearBlackRatio !== undefined && ph.nearBlackRatio > 0.6 && !intent.wantsNightTheme)) {
         status = 'Partially implemented';
         actual = `3D scene exists, but daylight sky/lighting defect persists (meanLuminance=${ph?.meanLuminance ?? 'n/a'}, nearBlackRatio=${ph?.nearBlackRatio ?? 'n/a'}).`;
+        remainingIssues.push(actual);
+      } else if (missingGroundPlane) {
+        status = 'Partially implemented';
+        actual = `3D scene is missing a visible ground/terrain plane beneath objects (bottom band matches solid sky luminance=${ig?.bottomMeanLuminance}, variety=${ig?.bottomColorVariety}).`;
+        remainingIssues.push(actual);
+      } else if (flatWallBlocked) {
+        status = 'Partially implemented';
+        actual = `Player camera appears blocked against a flat wall/fog surface (centerUniformRatio=${ig?.centerUniformRatio}, centerColorVariety=${ig?.centerColorVariety}). Spawn with an open arena sightline.`;
         remainingIssues.push(actual);
       } else if (hasChromeRun && ph?.hudContrastOk !== false) {
         status = 'Implemented and verified';
@@ -578,8 +637,8 @@ export function evaluateRequirementsAndVerification(
     });
   }
 
-  // 7. Mobile Horizontal Landscape Controls & Responsive Window Resize
-  if (intent.wantsMobileControls) {
+  // 7. Mobile Horizontal Landscape Controls & Responsive Window Resize (3D shooters require full touch HUD; non-3D checks clean responsive layout & zero overlaps)
+  if (intent.wantsMobileControls && intent.wants3d) {
     const mobileFiles = allPaths.filter((p) => /mobile|touch|control/i.test(p));
     const hasJoystick = /joystick|thumbstick|touchstart|touchmove|onMoveStick/i.test(reachableCode);
     const hasLookPad = /look|onLook|touchmove/i.test(reachableCode);
@@ -603,9 +662,13 @@ export function evaluateRequirementsAndVerification(
       status = 'Partially implemented';
       actual = `Mobile controls missing ${missingMob.join(', ')}.`;
       remainingIssues.push(actual);
-    } else if (hasChromeRun && (ph?.mobileLandscapeOverflowPx ?? 0) <= 24) {
+    } else if (hasChromeRun && (ph?.mobileLandscapeOverflowPx ?? 0) <= 24 && (ig?.mobileOverlapCount ?? 0) === 0) {
       status = 'Implemented and verified';
-      actual = `Responsive mobile landscape (844x390) thumbstick, look pad, Aim/Shoot/Jump/Reload & resize verified (overflow=${ph?.mobileLandscapeOverflowPx ?? 0}px).`;
+      actual = `Responsive mobile landscape (844x390) thumbstick, look pad, Aim/Shoot/Jump/Reload & resize verified (overflow=${ph?.mobileLandscapeOverflowPx ?? 0}px, overlaps=0).`;
+    } else if (hasChromeRun && (ig?.mobileOverlapCount ?? 0) > 0) {
+      status = 'Partially implemented';
+      actual = `Mobile landscape controls overlap on 844x390 (${(ig?.mobileOverlaps || []).join(', ')}). Reposition HUD/buttons cleanly.`;
+      remainingIssues.push(actual);
     } else {
       status = 'Implemented but not verified';
       actual = 'Full mobile touch controls & resize listener wired cleanly; 844x390 browser check not yet verified.';
@@ -623,25 +686,113 @@ export function evaluateRequirementsAndVerification(
     });
   }
 
-  // Generic build/runtime check entry if prompt wasn't 3D/game specific
+  // 8. 2D Canvas Game / Interactive Canvas App Requirement
+  if (intent.wants2dCanvas) {
+    const hasCanvas = /<canvas\b|getContext\s*\(\s*['"]2d['"]\s*\)/i.test(reachableCode);
+    const hasLoop = /requestAnimationFrame|useFrame/i.test(reachableCode);
+    const hasInput = /keydown|pointerdown|touchstart|mousedown|mousemove|onClick/i.test(reachableCode);
+    let status: RequirementVerificationStatus;
+    let actual: string;
+    if (!hasCanvas || !hasLoop) {
+      status = hasCanvas ? 'Partially implemented' : 'Not implemented';
+      actual = `2D Canvas app incomplete — hasCanvas=${hasCanvas}, animationLoop=${hasLoop}.`;
+      remainingIssues.push(actual);
+    } else if (!hasInput) {
+      status = 'Partially implemented';
+      actual = '2D Canvas renders loop, but lacks keyboard/pointer/touch input handlers.';
+      remainingIssues.push(actual);
+    } else if (hasChromeRun && ((ph?.canvasCount ?? 0) === 0 || (ig?.canvasFrameDeltaAfterInput ?? 0) < 20)) {
+      status = 'Partially implemented';
+      actual = `2D Canvas did not show active rendered frame updates after CTA/input (canvases=${ph?.canvasCount ?? 0}, frameDelta=${ig?.canvasFrameDeltaAfterInput ?? 0}).`;
+      remainingIssues.push(actual);
+    } else if (hasChromeRun && (ig?.mobileOverlapCount ?? 0) > 0) {
+      status = 'Partially implemented';
+      actual = `2D Canvas controls overlap on mobile landscape 844x390 (${(ig?.mobileOverlaps || []).join(', ')}).`;
+      remainingIssues.push(actual);
+    } else if (hasChromeRun && runtimeErrors === 0) {
+      status = 'Implemented and verified';
+      actual = `Interactive 2D Canvas loop, controls, and responsive layout verified in Chrome (frameDelta=${ig?.canvasFrameDeltaAfterInput ?? 0}, overlaps=0).`;
+    } else {
+      status = 'Implemented but not verified';
+      actual = '2D Canvas loop and controls wired cleanly; Chrome interaction pending.';
+    }
+    requirements.push({
+      id: 'canvas_2d_app',
+      description: 'Interactive 2D Canvas rendering loop, responsive scaling, keyboard/touch controls & HUD without overlap',
+      expectedBehavior: 'Continuously renders 2D Canvas, responds visibly to input, zero runtime errors and zero mobile overlap',
+      sourceFiles: reach.reachableClientFiles.size > 0 ? Array.from(reach.reachableClientFiles).slice(0, 8) : allPaths.slice(0, 8),
+      testProcedure: 'Run tsc/esbuild + mount canvas in Chrome + click CTA + send keyboard/pointer inputs',
+      actualResult: actual,
+      evidence: `canvasCount=${ph?.canvasCount ?? 0}, frameDelta=${ig?.canvasFrameDeltaAfterInput ?? 'n/a'}`,
+      status,
+    });
+  }
+
+  // 9. Interactive Web App / AI Chat App (e.g. ChatGPT / Gemini Clone) Requirement
+  if (intent.wantsAppAi) {
+    const usesMistBackendAi = /\/api\/app-ai|window\.mistAI|mistAI\./i.test(reachableCode);
+    const asksUserForKey = ig?.apiKeyPromptDetected || /enter (your )?(openai|gemini|api) key|paste api key/i.test(reachableCode);
+    let status: RequirementVerificationStatus;
+    let actual: string;
+    if (!usesMistBackendAi || asksUserForKey) {
+      status = usesMistBackendAi ? 'Partially implemented' : 'Not implemented';
+      actual = asksUserForKey
+        ? 'AI app asks end-users for an API key instead of using Mist built-in `/api/app-ai` / `window.mistAI` relay.'
+        : 'AI chat/assistant UI missing real `POST /api/app-ai` or `window.mistAI` calls.';
+      remainingIssues.push(actual);
+    } else if (hasChromeRun && (runtimeErrors > 0 || ig?.errorBoundaryTriggered || ig?.domInteractionChanged === false)) {
+      status = 'Partially implemented';
+      actual = `AI web app rendered, but interactive prompt submission / DOM update or runtime check failed (errors=${runtimeErrors}, domChanged=${ig?.domInteractionChanged}).`;
+      remainingIssues.push(actual);
+    } else if (hasChromeRun && runtimeErrors === 0) {
+      status = 'Implemented and verified';
+      actual = 'Interactive AI web app wired to `/api/app-ai` / `window.mistAI`, zero API-key nag, responsive DOM interaction verified in Chrome.';
+    } else {
+      status = 'Implemented but not verified';
+      actual = 'App AI endpoints wired cleanly without prompting for user keys; Chrome verification pending.';
+    }
+    requirements.push({
+      id: 'interactive_ai_app',
+      description: 'Live AI chat/assistant web app wired to Mist /api/app-ai with responsive threads, composer & zero API key prompt',
+      expectedBehavior: 'Typing a message and submitting calls real App AI without asking for an API key and updates UI state cleanly',
+      sourceFiles: reach.reachableClientFiles.size > 0 ? Array.from(reach.reachableClientFiles).slice(0, 8) : allPaths.slice(0, 8),
+      testProcedure: 'Inspect reachable AI calls + Chrome fill/submit test + check desktop/mobile overflow and zero errors',
+      actualResult: actual,
+      evidence: `usesAppAi=${usesMistBackendAi}, domChanged=${ig?.domInteractionChanged ?? 'n/a'}, appAiExposed=${ig?.appAiExposed ?? 'n/a'}`,
+      status,
+    });
+  }
+
+  // Generic build/runtime check entry if prompt wasn't 3D/game/AI specific
   if (requirements.length === 0) {
+    const interactiveOk = !hasChromeRun || ((ig?.interactiveControlCount ?? 1) > 0 && ig?.domInteractionChanged !== false);
+    const visualOverlapOk = !hasChromeRun || (ig?.mobileOverlapCount ?? 0) === 0;
+    const healthy = input.buildVerified && hasChromeRun && runtimeErrors === 0 && !ig?.errorBoundaryTriggered && reach.deadCodeFiles.length === 0 && interactiveOk && visualOverlapOk;
+    if (hasChromeRun && !interactiveOk) {
+      remainingIssues.push('Interactive web controls did not update DOM state when exercised in Chrome.');
+    }
+    if (hasChromeRun && !visualOverlapOk) {
+      remainingIssues.push(`Mobile layout overlap detected on 844x390 (${(ig?.mobileOverlaps || []).join(', ')}).`);
+    }
     requirements.push({
       id: 'core_app_build',
-      description: 'Core requested application UI compiles cleanly, renders with zero runtime errors, and has no dead modules',
-      expectedBehavior: 'Clean TypeScript + esbuild output and healthy non-blank interactive DOM render',
+      description: 'Core requested application UI compiles cleanly, renders with zero runtime errors, interactive controls work, and no dead modules',
+      expectedBehavior: 'Clean TypeScript + esbuild output, responsive non-blank DOM, and interactive state transitions in Chrome',
       sourceFiles: reach.reachableClientFiles.size > 0 ? Array.from(reach.reachableClientFiles).slice(0, 8) : allPaths.slice(0, 8),
-      testProcedure: 'Run tsc + esbuild + inspect rendered DOM and console errors in Chrome',
+      testProcedure: 'Run tsc + esbuild + click/type interactive controls in Chrome (1280x800 & 844x390)',
       actualResult: input.buildVerified
-        ? hasChromeRun && runtimeErrors === 0
-          ? 'Built and verified cleanly in Chrome with 0 runtime errors.'
-          : 'Built cleanly; live browser inspection pending or recorded warnings.'
+        ? healthy
+          ? 'Built and verified cleanly in Chrome with interactive DOM updates and 0 runtime errors.'
+          : hasChromeRun
+            ? `Chrome found UI/interaction issue(s): runtimeErrors=${runtimeErrors}, domChanged=${ig?.domInteractionChanged}, overlaps=${ig?.mobileOverlapCount ?? 0}.`
+            : 'Built cleanly; live browser inspection pending.'
         : `Build failed: ${input.buildError || 'unknown error'}`,
-      evidence: `files=${allPaths.length}, deadCode=${reach.deadCodeFiles.length}`,
+      evidence: `files=${allPaths.length}, deadCode=${reach.deadCodeFiles.length}, domChanged=${ig?.domInteractionChanged ?? 'n/a'}`,
       status: !input.buildVerified
         ? 'Not implemented'
-        : hasChromeRun && runtimeErrors === 0 && reach.deadCodeFiles.length === 0
+        : healthy
           ? 'Implemented and verified'
-          : reach.deadCodeFiles.length > 0
+          : hasChromeRun || reach.deadCodeFiles.length > 0
             ? 'Partially implemented'
             : 'Implemented but not verified',
     });
@@ -661,9 +812,11 @@ export function evaluateRequirementsAndVerification(
     ? 'not_run'
     : (ph?.horizontalOverflowPx ?? 0) <= 24 &&
         (ph?.mobileLandscapeOverflowPx ?? 0) <= 24 &&
+        (ig?.mobileOverlapCount ?? 0) === 0 &&
         ph?.hudContrastOk !== false &&
         ph?.reticleCentered !== false &&
-        !(intent.wantsDaylightEnvironment && (ph?.meanLuminance ?? 0) < 42)
+        !(intent.wantsDaylightEnvironment && (ph?.meanLuminance ?? 0) < 42) &&
+        !remainingIssues.some((x) => /missing a visible ground|flat wall|overlap/i.test(x))
       ? 'passed'
       : 'failed';
 

@@ -358,24 +358,56 @@ function buildActiveKeySummary(config: AiProviderConfig): string {
   return `- The user's active BYOK API key (${masked} on ${providerTitle} · ${config.model}) IS ALREADY CONFIGURED AND ACTIVE in Mist — if interactive App AI is enabled, POST /api/app-ai automatically authenticates using that key (never prompt users for an API key).`;
 }
 
+function buildMultimodalScreenshotParts(
+  promptText: string,
+  inspection?: PreviewInspectionResult,
+): string | ByokMessageContentPart[] {
+  const parts: ByokMessageContentPart[] = [{ type: 'text', text: promptText }];
+  if (inspection?.screenshotDataUrl && /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(inspection.screenshotDataUrl)) {
+    parts.push({ type: 'image_url', image_url: { url: inspection.screenshotDataUrl, detail: 'high' } });
+  }
+  if (inspection?.mobileScreenshotDataUrl && /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(inspection.mobileScreenshotDataUrl)) {
+    parts.push({ type: 'image_url', image_url: { url: inspection.mobileScreenshotDataUrl, detail: 'low' } });
+  }
+  return parts.length > 1 ? parts : promptText;
+}
+
 function buildDomainArchitectureDirective(prompt: string, files: ProjectFile[]): string {
   const profile = classifyPromptIntent(prompt, files);
-  if (profile.domain !== 'game_3d') return '';
   const checklist: string[] = [
-    '- 3D ENGINE & SKY: Use THREE.PerspectiveCamera + THREE.WebGLRenderer({ antialias: true }). Render a coherent sunlit sky gradient dome + directional shadows + HemisphereLight + fog (unless a night/dark setting was explicitly requested — do NOT leave an accidental 0x050508 void).',
-    '- PLAYER CONTROLLER & PHYSICS: Implement smooth pointer-lock mouse look WITH click/drag fallback, camera-relative WASD movement, Space jump + gravity + ground detection, and AABB obstacle/building collision sliding.',
-    '- HUD & RETICLE: Put high-contrast text-white badges on HUD panels and place the aiming reticle cleanly at viewport center (fixed inset-0 flex items-center justify-center pointer-events-none).',
-    '- COMBAT & BOTS: Import and spawn active 3D enemy bots cleanly in src/App.tsx (never leave dead unimported src/game/enemies.ts!), wire raycast hit detection, visible tracers/muzzle flash, reload (R), HP/damage, and respawning.',
+    '- SANDBOX EFFICIENCY: Mist sandbox ALREADY provides React 19, Tailwind v4, Lucide, Motion, and Three.js. Do NOT run `npm install` or waste files creating `vite.config.ts`, `tsconfig.json`, `package.json`, or `src/declarations.d.ts` — always put explicit `text-white` / high-contrast text colors directly on JSX containers and use `run_terminal({ "command": "build" })`.',
   ];
-  if (profile.wantsMultipleMaps) {
-    checklist.push('- MULTIPLE MAPS: Build >= 2 genuinely distinct selectable maps with separate geometry/colliders/spawn points and clean map-switching teardown.');
+
+  if (profile.domain === 'game_3d') {
+    checklist.push(
+      '- MODULAR ARCHITECTURE: Batch your complete multi-module codebase in ONE `write_files` call (`src/index.css`, `src/game/mapBuilder.ts`, `src/game/weapons.ts`, `src/game/enemies.ts`, `src/components/GameHUD.tsx`, `src/components/MobileControls.tsx`, `server/gameServer.ts`, wired in `src/App.tsx`).',
+      '- 3D ENGINE, SKY & GROUND: Use THREE.PerspectiveCamera + THREE.WebGLRenderer({ antialias: true }). ALWAYS create a textured ground/terrain plane (`receiveShadow = true`), coherent sunlit sky gradient dome + exponential fog + DirectionalLight + HemisphereLight (never leave floating rocks without ground or spawn facing a blocking wall).',
+      '- 1P WEAPON & PHYSICS: Render a first-person weapon viewmodel attached to camera, pointer-lock mouse look wrapped in `try { canvas.requestPointerLock?.(); } catch {}` WITH click/drag-look fallback (never crash if Pointer Lock throws WrongDocumentError in iframes), camera-relative WASD, Space jump + gravity + ground detection, and AABB obstacle collision sliding.',
+      '- HUD & RETICLE: Put explicit `text-white` high-contrast HUD badges, center the aiming reticle (`fixed inset-0 flex items-center justify-center pointer-events-none`), and place 844x390 touch controls (thumbstick, look pad, Fire, Aim, Jump, Reload) without overlapping HP/Ammo.',
+      '- COMBAT & BOTS: Import `enemies.ts` into `src/App.tsx` so active 3D bots spawn, patrol, take damage, die, and respawn with raycast shooting + tracers + `R` reload.',
+    );
+    if (profile.wantsMultipleMaps) {
+      checklist.push('- MULTIPLE MAPS: Build >= 2 genuinely distinct selectable maps with separate geometry/colliders/spawn points and clean map-switching teardown.');
+    }
+    if (profile.wantsMultiplayer) {
+      checklist.push('- MULTIPLAYER: Implement real WebSocket server code (`server/gameServer.ts`) + client WebSocket sync with player join/leave/state validation without crashing standalone local gameplay.');
+    }
+  } else if (profile.wants2dCanvas) {
+    checklist.push(
+      '- 2D CANVAS ARCHITECTURE: Always mount a crisp DPR-scaled `<canvas className="block w-full h-full touch-none" />` at root across phases, driven by a delta-clamped `requestAnimationFrame` loop in refs (dt <= 0.05).',
+      '- INTERACTION & MOBILE: Wire keyboard (Arrows/WASD/Space) AND non-overlapping pointer/touch buttons cleanly on 844x390.',
+    );
+  } else if (profile.wantsAppAi) {
+    checklist.push(
+      '- AI CHAT APP ARCHITECTURE (ChatGPT/Gemini caliber): Build multi-thread sidebar history + "New Chat" button, explicit `text-white`/`text-zinc-100` readable contrast, prompt composer textarea (Enter to send), formatted message bubbles with code blocks & copy buttons, persona/model selector, and loading indicator.',
+      '- REAL BACKEND AI: Call `fetch("/api/app-ai", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt, messages, systemInstruction }) })` parsing `data.text || data.response` — NEVER prompt users to enter an API key.',
+    );
+  } else {
+    checklist.push(
+      '- INTERACTIVE WEB APP ARCHITECTURE: Every navigation tab, search/filter, form, modal, and primary CTA button must drive real state updates cleanly with high explicit contrast and zero horizontal overflow on 1280x800 and 844x390.',
+    );
   }
-  if (profile.wantsMultiplayer) {
-    checklist.push('- MULTIPLAYER: Implement real WebSocket server code (server/gameServer.ts) + client WebSocket connection with player join/leave, state sync, and disconnect cleanup (never call local bots multiplayer).');
-  }
-  if (profile.wantsMobileControls) {
-    checklist.push('- MOBILE & RESIZE: Include window.addEventListener("resize", ...) camera/renderer handling plus complete 844x390 landscape controls (movement thumbstick, touch-look pad, Fire, Aim, Jump, Reload).');
-  }
+
   return `\nDOMAIN ARCHITECTURE & ACCEPTANCE CHECKLIST:\n${checklist.join('\n')}`;
 }
 
@@ -399,7 +431,7 @@ function buildInitialUserMessage(
 ${aiDirective}
 ${modelNote}${domainChecklist}${searchSuffix}
 
-Batch cohesive files cleanly with \`write_files\` (or \`write_file\`), verify EVERY requirement module is imported/reachable from \`src/App.tsx\`, call \`run_terminal({ "command": "build" })\` cleanly before finishing${params.enablePreviewInspection ? ' and `inspect_preview` if available' : ''}.
+Batch cohesive, COMPLETE, NON-STUBBED implementation files cleanly with \`write_files\` on your first step (for complex 3D/multiplayer/AI apps, write full working implementations in every module on turn 1 — NEVER leave skeletal 10-line placeholders), verify EVERY requirement module is imported/reachable from \`src/App.tsx\`, call \`run_terminal({ "command": "build" })\` cleanly before finishing${params.enablePreviewInspection ? ' and `inspect_preview` if available' : ''}.
 When finished, summarize what you built and respond with:
 {"projectName":"Short Title","description":"One sentence summary","summary":"Concise summary of verified work"}`;
     return promptText;
@@ -465,7 +497,7 @@ ${curated.selectedFilesText}
 Diagnose every runtime error, blank/dark sky, contrast bug, missing mechanic, or unimported dead file. Fix ALL issues cleanly using \`edit_file\` / \`write_files\` / \`write_file\`, and run \`run_terminal({ "command": "build" })\` before finishing.
 Respond with JSON \`{"summary":"What was fixed and verified"}\`.`;
 
-  if (h?.screenshotDataUrl?.startsWith('data:image/png;base64,')) {
+  if (h?.screenshotDataUrl && /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(h.screenshotDataUrl)) {
     return [
       { type: 'text', text: textPart },
       { type: 'image_url', image_url: { url: h.screenshotDataUrl, detail: 'high' } },
@@ -475,7 +507,9 @@ Respond with JSON \`{"summary":"What was fixed and verified"}\`.`;
 }
 
 export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<AgentBuilderResult> {
-  const maxIterations = Math.min(10, Math.max(2, params.maxIterations ?? 8));
+  const promptDomain = classifyPromptIntent(params.instruction, params.initialFiles || []).domain;
+  const defaultIterBudget = promptDomain === 'game_3d' || promptDomain === 'fullstack_app' ? 10 : 8;
+  const maxIterations = Math.min(12, Math.max(2, params.maxIterations ?? defaultIterBudget));
   let files: ProjectFile[] = params.initialFiles ? validateProjectFilesPayload(params.initialFiles) : [];
   const changedFiles = new Set<string>();
   const toolActivities: AgentToolActivity[] = [];
@@ -659,7 +693,12 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
   let checkpointFiles: ProjectFile[] = files.length > 0 ? [...files] : [];
   let failureDiagnosis: string | undefined;
   let lastPreviewInspection: PreviewInspectionResult | undefined;
+  let lastInspectedSignature = '';
+  let lastVerificationReportFromCheck: VerificationSummaryReport | undefined;
   let firstAttemptReport: VerificationSummaryReport | undefined;
+
+  const computeFilesSignature = (list: ProjectFile[]) =>
+    list.map((f) => `${f.path}:${f.content.length}`).join('|');
 
   const inspectPreviewFn =
     params.inspectPreviewImpl || (allowPreviewInspect ? inspectRenderedPreviewInBrowser : null);
@@ -668,6 +707,10 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
     inspection?: PreviewInspectionResult;
     report: VerificationSummaryReport;
   }> => {
+    const curSig = `${computeFilesSignature(files)}#${Boolean(lastBuildResult && lastBuildResult.exitCode === 0 && !dirtySinceLastBuild)}#${clickSelector || ''}`;
+    if (curSig === lastInspectedSignature && lastVerificationReportFromCheck) {
+      return { inspection: lastPreviewInspection, report: lastVerificationReportFromCheck };
+    }
     let inspection: PreviewInspectionResult | undefined;
     let bundleErr: string | null = null;
     if (inspectPreviewFn && files.length > 0) {
@@ -696,6 +739,8 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
       interactiveGameplay: inspection?.interactiveGameplay,
       telemetry: { ...telemetry, changedFilesCount: changedFiles.size, wallClockMs: Date.now() - startedWallAt },
     });
+    lastInspectedSignature = curSig;
+    lastVerificationReportFromCheck = report;
     return { inspection, report };
   };
 
@@ -1274,14 +1319,25 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
         ...(turn.assistantExtraContent !== undefined ? { extra_content: turn.assistantExtraContent } : {}),
       });
 
+      let inspectRanInTurn = false;
       for (const call of turn.toolCalls) {
         telemetry.toolCalls += 1;
+        if (call.function.name === 'inspect_preview') inspectRanInTurn = true;
         const toolOutput = await executeSingleTool(call);
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
           name: call.function.name,
           content: toolOutput,
+        });
+      }
+      if (inspectRanInTurn && lastPreviewInspection?.screenshotDataUrl && iteration < maxIterations) {
+        messages.push({
+          role: 'user',
+          content: buildMultimodalScreenshotParts(
+            'Attached are the actual desktop (1280x800) and mobile (844x390) screenshots rendered by Chrome for your `inspect_preview` call. Visually inspect contrast, text legibility, layout overlaps, ground/scene composition, and interactive controls; fix anything defective or incomplete.',
+            lastPreviewInspection,
+          ),
         });
       }
       continue;
@@ -1430,12 +1486,13 @@ export async function runMistBuilderAgent(params: AgentBuilderParams): Promise<A
       if (hasActionableDefect && iteration < maxIterations && !telemetry.quotaExhausted) {
         emit({
           type: 'phase',
-          phase: `Repairing ${checkRes.report.remainingIssues.length} detected runtime/visual/requirement defect(s)...`,
+          phase: `Repairing ${checkRes.report.remainingIssues.length} detected runtime/visual/requirement defect(s) (with screenshot inspection)...`,
         });
         messages.push({ role: 'assistant', content: turn.text || 'Completed initial build.' });
+        const repairPrompt = `Mist's automated Chrome WebGL & requirement verification rejected "verifiedClean" due to these REAL defects:\n- ${checkRes.report.remainingIssues.join('\n- ')}\n\nInspect the attached rendered desktop/mobile screenshot(s) carefully. Fix EVERY remaining requirement, dead/unimported file (${checkRes.report.deadFiles.join(', ') || 'none'}), visual composition / missing ground / camera wall spawn / overlapping button / dark contrast defect cleanly using \`write_files\` / \`edit_file\`, then run \`run_terminal({ "command": "build" })\` before finishing.`;
         messages.push({
           role: 'user',
-          content: `Mist's automated Chrome WebGL & requirement verification rejected "verifiedClean" due to these REAL defects:\n- ${checkRes.report.remainingIssues.join('\n- ')}\n\nFix EVERY remaining requirement, dead/unimported file (${checkRes.report.deadFiles.join(', ') || 'none'}), sky/lighting/HUD contrast defect cleanly using \`write_files\` / \`edit_file\`, then run \`run_terminal({ "command": "build" })\` before finishing.`,
+          content: buildMultimodalScreenshotParts(repairPrompt, checkRes.inspection),
         });
         continue;
       }

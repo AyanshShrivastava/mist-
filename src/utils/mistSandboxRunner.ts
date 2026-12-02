@@ -137,6 +137,19 @@ export async function withProjectSandbox<T>(
 interface Window {
   mistAI?: MistAiClient;
 }
+declare module '*.css' {}
+declare module '*.svg' {
+  const src: string;
+  export default src;
+}
+declare module '*.png' {
+  const src: string;
+  export default src;
+}
+declare module '*.jpg' {
+  const src: string;
+  export default src;
+}
 `,
         'utf8',
       );

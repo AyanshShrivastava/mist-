@@ -23,6 +23,17 @@ export interface PreviewInspectionResult {
     meanLuminance: number;
     nearBlackRatio: number;
     skyMeanLuminance: number;
+    centerColorVariety?: number;
+    centerUniformRatio?: number;
+    bottomMeanLuminance?: number;
+    bottomColorVariety?: number;
+    mobileOverlapCount?: number;
+    mobileOverlaps?: string[];
+    domInteractionChanged?: boolean;
+    interactiveControlCount?: number;
+    errorBoundaryTriggered?: boolean;
+    apiKeyPromptDetected?: boolean;
+    appAiExposed?: boolean;
     hudTextBefore: string;
     hudTextAfter: string;
     mouseLookResponsive: boolean;
@@ -311,6 +322,10 @@ async function analyzeCompositedPngInChrome(
   meanLuminance: number;
   nearBlackRatio: number;
   skyMeanLuminance: number;
+  bottomMeanLuminance: number;
+  centerColorVariety: number;
+  bottomColorVariety: number;
+  centerUniformRatio: number;
   colorVarietyCount: number;
   signature: number[];
 }> {
@@ -325,30 +340,48 @@ async function analyzeCompositedPngInChrome(
         const ctx = c.getContext('2d');
         ctx.drawImage(img, 0, 0, 48, 30);
         const d = ctx.getImageData(0, 0, 48, 30).data;
-        let nonBlack = 0, lumSum = 0, skyLumSum = 0, skyPixels = 0;
+        let nonBlack = 0, lumSum = 0, skyLumSum = 0, skyPixels = 0, botLumSum = 0, botPixels = 0;
         const buckets = new Set();
+        const centerBuckets = new Map();
+        const bottomBuckets = new Set();
+        let centerPixels = 0;
         const sig = [];
         for (let y = 0; y < 30; y++) {
           for (let x = 0; x < 48; x++) {
             const idx = (y * 48 + x) * 4;
             const r = d[idx], g = d[idx+1], b = d[idx+2];
             const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const bucket = (r >> 5) + ',' + (g >> 5) + ',' + (b >> 5);
             lumSum += lum;
             if (lum > 18) nonBlack++;
             if (y < 9) { skyLumSum += lum; skyPixels++; }
-            buckets.add((r >> 5) + ',' + (g >> 5) + ',' + (b >> 5));
+            if (y >= 20) { botLumSum += lum; botPixels++; bottomBuckets.add(bucket); }
+            if (y >= 9 && y < 21 && x >= 12 && x < 36) {
+              centerPixels++;
+              centerBuckets.set(bucket, (centerBuckets.get(bucket) || 0) + 1);
+            }
+            buckets.add(bucket);
             if (sig.length < 360) sig.push(Math.round(lum));
           }
         }
+        let maxCenterBucket = 0;
+        for (const v of centerBuckets.values()) if (v > maxCenterBucket) maxCenterBucket = v;
         resolve({
           meanLuminance: Number((lumSum / (48 * 30)).toFixed(1)),
           nearBlackRatio: Number((1 - nonBlack / (48 * 30)).toFixed(3)),
           skyMeanLuminance: Number((skyLumSum / Math.max(1, skyPixels)).toFixed(1)),
+          bottomMeanLuminance: Number((botLumSum / Math.max(1, botPixels)).toFixed(1)),
+          centerColorVariety: centerBuckets.size,
+          bottomColorVariety: bottomBuckets.size,
+          centerUniformRatio: Number((maxCenterBucket / Math.max(1, centerPixels)).toFixed(3)),
           colorVarietyCount: buckets.size,
           signature: sig,
         });
       };
-      img.onerror = () => resolve({ meanLuminance: 0, nearBlackRatio: 1, skyMeanLuminance: 0, colorVarietyCount: 0, signature: [] });
+      img.onerror = () => resolve({
+        meanLuminance: 0, nearBlackRatio: 1, skyMeanLuminance: 0, bottomMeanLuminance: 0,
+        centerColorVariety: 0, bottomColorVariety: 0, centerUniformRatio: 1, colorVarietyCount: 0, signature: [],
+      });
       img.src = 'data:image/png;base64,${base64Png}';
     })`,
   }).then((r) => r.result?.value);
@@ -412,6 +445,37 @@ export async function inspectRenderedPreviewInBrowser(
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
+    // During standalone file:// Chrome inspection, provide an isolated App AI test endpoint responder
+    // so AI chat UIs calling fetch('/api/app-ai') exercise their real send -> render pipeline without file:// network failures.
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        if (window.location.protocol !== 'file:') return;
+        const baseFetch = window.fetch ? window.fetch.bind(window) : null;
+        if (!baseFetch) return;
+        window.fetch = function(input, init) {
+          try {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            if (url === '/api/app-ai' || url.endsWith('/api/app-ai')) {
+              let reqText = 'hello';
+              try {
+                const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : {};
+                reqText = body.prompt || (Array.isArray(body.messages) ? body.messages[body.messages.length - 1]?.content : '') || 'hello';
+              } catch (_) {}
+              const reply = 'Verified App AI response to: ' + String(reqText).slice(0, 80);
+              return Promise.resolve(new Response(JSON.stringify({
+                text: reply,
+                response: reply,
+                content: reply,
+                reply: reply,
+                provider: 'Mist Chrome Test Harness',
+                model: 'app-ai-probe'
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+            }
+          } catch (_) {}
+          return baseFetch(input, init);
+        };
+      })();`,
+    });
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1280,
       height: 800,
@@ -428,9 +492,12 @@ export async function inspectRenderedPreviewInBrowser(
         const explicitSel = ${options?.clickSelector ? JSON.stringify(options.clickSelector) : 'null'};
         const target = explicitSel
           ? document.querySelector(explicitSel)
-          : Array.from(document.querySelectorAll('button, [role="button"], a')).find((el) =>
-              /play|deploy|start|enter|join|quick|launch|arena|select\s*mission|mission|begin/i.test((el.textContent || '').trim())
-            );
+          : Array.from(document.querySelectorAll('button, [role="button"], a, div, span')).find((el) => {
+              const t = (el.textContent || '').trim();
+              if (!t || t.length > 90) return false;
+              const isInteractive = el.tagName === 'BUTTON' || el.tagName === 'A' || el.getAttribute('role') === 'button' || /click to start/i.test(t) || window.getComputedStyle(el).cursor === 'pointer';
+              return isInteractive && /play|deploy|start|enter|join|quick|launch|arena|select\s*mission|mission|begin|click to start/i.test(t);
+            });
         if (target && typeof target.click === 'function') {
           target.click();
           return (target.textContent || '').trim().slice(0, 80);
@@ -472,61 +539,118 @@ export async function inspectRenderedPreviewInBrowser(
           }
         }
 
-        // Check HUD text readability against own or scene dark background
+        // Check text contrast against own or effective ancestor background (catches both game HUD & dark-on-dark web UI bugs)
         let hudContrastOk = true;
-        const textEls = Array.from(document.querySelectorAll('div, span, p, button')).filter((el) => {
-          const ownText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0);
-          return ownText && /hp|ammo|kills|score|wave|round|weapon/i.test(el.textContent || '');
-        });
         const parseRgb = (s) => {
           const m = (s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
           if (!m) return null;
           return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] !== undefined ? Number(m[4]) : 1 };
         };
         const lum = (c) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        const effectiveBgLum = (node) => {
+          let cur = node;
+          while (cur && cur.nodeType === 1) {
+            const bg = parseRgb(window.getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a >= 0.45) return lum(bg);
+            cur = cur.parentElement;
+          }
+          return null;
+        };
+        const textEls = Array.from(document.querySelectorAll('h1, h2, h3, button, input, textarea, div, span, p')).filter((el) => {
+          if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return Boolean(el.value);
+          const ownText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0);
+          return ownText && (el.textContent || '').trim().length > 0;
+        }).slice(0, 60);
         for (const el of textEls) {
           const cs = window.getComputedStyle(el);
           const fg = parseRgb(cs.color);
-          const bg = parseRgb(cs.backgroundColor);
-          if (fg && lum(fg) < 40 && (!bg || bg.a < 0.7 || lum(bg) < 55)) {
+          const bgL = effectiveBgLum(el);
+          if (fg && lum(fg) < 42 && (bgL === null ? /hp|ammo|kills|score|wave|round|weapon/i.test(el.textContent || '') : bgL < 55)) {
             hudContrastOk = false;
             break;
           }
         }
 
+        const errorBoundaryTriggered = /Preview Render Error/i.test(text);
+        const apiKeyPromptDetected = /enter (your )?(openai|gemini|api) key|missing api key|paste api key/i.test(text);
+        const appAiExposed = Boolean(window.mistAI && typeof window.mistAI.complete === 'function');
+        const interactiveControlCount = document.querySelectorAll('button, [role="button"], input, textarea, select').length;
+
         return {
           rootHtmlLength: rootHtml.length,
           textLength: text.length,
-          hudText: text.slice(0, 400),
+          hudText: text.slice(0, 500),
+          domSignature: rootHtml.slice(0, 1500),
           elementCount: document.querySelectorAll('*').length,
           canvasCount: canvases.length,
           brokenImages: brokenImgs,
           desktopOverflowPx: overflowPx,
           hudContrastOk,
           reticleCentered,
+          errorBoundaryTriggered,
+          apiKeyPromptDetected,
+          appAiExposed,
+          interactiveControlCount,
         };
       })()`,
     });
     const d1 = domEval.result?.value;
 
-    // Interactive gameplay test: KeyW + Space + mouse drag look + left click
+    // Interactive gameplay + app UI test: keyboard movement, canvas mouse drag, AND web app input/button exercise
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 400, button: 'left', clickCount: 1 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 760, y: 365, button: 'left' });
-    await new Promise((r) => setTimeout(r, 550));
+    await new Promise((r) => setTimeout(r, 450));
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 760, y: 365, button: 'left', clickCount: 1 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
-    await new Promise((r) => setTimeout(r, 250));
+
+    // Exercise non-canvas web app interactive inputs/buttons (e.g. ChatGPT prompt box / sidebar tabs) cleanly
+    const appInteractEval = await cdp.send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        if (document.querySelectorAll('canvas').length > 0) return { exercised: 'canvas' };
+        const input = document.querySelector('textarea:not([disabled]), input[type="text"]:not([disabled]), input:not([type]):not([disabled])');
+        if (input) {
+          const proto = input.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && desc.set) desc.set.call(input, 'Hello Mist test prompt');
+          else input.value = 'Hello Mist test prompt';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const form = input.closest('form');
+          const containerBtns = input.parentElement ? Array.from(input.parentElement.querySelectorAll('button:not([disabled])')) : [];
+          const sendBtn = (form && form.querySelector('button[type="submit"], button:not([disabled])')) ||
+            Array.from(document.querySelectorAll('button:not([disabled])')).find((b) => /send|ask|submit|run|generate|go/i.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))) ||
+            containerBtns[containerBtns.length - 1];
+          if (sendBtn && typeof sendBtn.click === 'function') sendBtn.click();
+          else input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+          return { exercised: 'input_submit' };
+        }
+        const safeBtn = Array.from(document.querySelectorAll('button:not([disabled])')).find((b) => !/delete|reset|clear|remove|abort/i.test(b.textContent || ''));
+        if (safeBtn && typeof safeBtn.click === 'function') {
+          safeBtn.click();
+          return { exercised: 'button_click' };
+        }
+        return { exercised: 'none' };
+      })()`,
+    });
+    void appInteractEval;
+    await new Promise((r) => setTimeout(r, 350));
 
     const afterShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const afterStats = await analyzeCompositedPngInChrome(cdp, afterShot.data);
     const hudAfterEval = await cdp.send('Runtime.evaluate', {
       returnByValue: true,
-      expression: `(document.body.innerText || '').trim().slice(0, 400)`,
+      expression: `({
+        text: (document.body.innerText || '').trim().slice(0, 500),
+        domSignature: (document.getElementById('root')?.innerHTML || '').slice(0, 1500),
+      })`,
     });
-    const hudTextAfter: string = hudAfterEval.result?.value || '';
+    const hudTextAfter: string = hudAfterEval.result?.value?.text || '';
+    const domSigAfter: string = hudAfterEval.result?.value?.domSignature || '';
+    const domInteractionChanged =
+      domSigAfter !== String(d1?.domSignature || '') || hudTextAfter !== String(d1?.hudText || '');
 
     let frameDelta = 0;
     const s1 = beforeStats?.signature || [];
@@ -535,7 +659,7 @@ export async function inspectRenderedPreviewInBrowser(
       frameDelta += Math.abs((s1[i] || 0) - (s2[i] || 0));
     }
 
-    // Mobile landscape (844x390) check
+    // Mobile landscape (844x390) + control overlap check
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 844,
       height: 390,
@@ -546,10 +670,34 @@ export async function inspectRenderedPreviewInBrowser(
     const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const mobileEval = await cdp.send('Runtime.evaluate', {
       returnByValue: true,
-      expression: `(() => ({
-        mobileLandscapeOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-        touchControlsCount: document.querySelectorAll('button, [role="button"]').length,
-      }))()`,
+      expression: `(() => {
+        const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const controls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 4 && r.height > 4 && r.right > 0 && r.left < window.innerWidth && r.bottom > 0 && r.top < window.innerHeight;
+        });
+        const overlaps = [];
+        for (let i = 0; i < controls.length; i++) {
+          const a = controls[i].getBoundingClientRect();
+          for (let j = i + 1; j < controls.length; j++) {
+            if (controls[i].contains(controls[j]) || controls[j].contains(controls[i])) continue;
+            const b = controls[j].getBoundingClientRect();
+            const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+            const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+            const interArea = ix * iy;
+            const minArea = Math.min(a.width * a.height, b.width * b.height);
+            if (minArea > 0 && interArea / minArea > 0.2) {
+              overlaps.push(((controls[i].textContent || '').trim().slice(0,18) || 'btn') + ' vs ' + ((controls[j].textContent || '').trim().slice(0,18) || 'btn'));
+            }
+          }
+        }
+        return {
+          mobileLandscapeOverflowPx: overflow,
+          touchControlsCount: controls.length,
+          mobileOverlapCount: overlaps.length,
+          mobileOverlaps: overlaps.slice(0, 6),
+        };
+      })()`,
     });
     const mob = mobileEval.result?.value;
 
@@ -567,7 +715,7 @@ export async function inspectRenderedPreviewInBrowser(
       viewportWidth: 1280,
       viewportHeight: 800,
       brokenImages: Number(d1?.brokenImages || 0),
-      runtimeErrorCount: runtimeErrors.length,
+      runtimeErrorCount: runtimeErrors.length + (d1?.errorBoundaryTriggered ? 1 : 0),
       consoleErrorCount: consoleErrors.length,
       meanLuminance: beforeStats?.meanLuminance ?? 0,
       nearBlackRatio: beforeStats?.nearBlackRatio ?? 1,
@@ -598,6 +746,17 @@ export async function inspectRenderedPreviewInBrowser(
         meanLuminance: beforeStats?.meanLuminance ?? 0,
         nearBlackRatio: beforeStats?.nearBlackRatio ?? 1,
         skyMeanLuminance: beforeStats?.skyMeanLuminance ?? 0,
+        centerColorVariety: beforeStats?.centerColorVariety ?? 0,
+        centerUniformRatio: beforeStats?.centerUniformRatio ?? 1,
+        bottomMeanLuminance: beforeStats?.bottomMeanLuminance ?? 0,
+        bottomColorVariety: beforeStats?.bottomColorVariety ?? 0,
+        mobileOverlapCount: Number(mob?.mobileOverlapCount || 0),
+        mobileOverlaps: Array.isArray(mob?.mobileOverlaps) ? mob.mobileOverlaps : [],
+        domInteractionChanged,
+        interactiveControlCount: Number(d1?.interactiveControlCount || 0),
+        errorBoundaryTriggered: Boolean(d1?.errorBoundaryTriggered),
+        apiKeyPromptDetected: Boolean(d1?.apiKeyPromptDetected),
+        appAiExposed: Boolean(d1?.appAiExposed),
         hudTextBefore: String(d1?.hudText || ''),
         hudTextAfter,
         mouseLookResponsive: frameDelta > 45,

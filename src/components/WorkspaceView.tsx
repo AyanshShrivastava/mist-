@@ -389,7 +389,7 @@ export default function WorkspaceView({
             ref={iframeRef}
             title="Mist Live Website Preview"
             srcDoc={bundledHtml}
-            sandbox="allow-scripts allow-forms allow-modals allow-popups"
+            sandbox="allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock"
             onLoad={syncBridgeToIframe}
             className="h-full w-full border-0 bg-white"
           />

@@ -744,41 +744,9 @@ export default function App() {
           telemetry?: BuilderTelemetrySummary;
         } | null = null;
 
-        const requiresServerAgenticPipeline = /\b(3d|three\.?js|shooter|multiplayer|server|backend|database|physics|bots?|game|mobile)\b/i.test(
-          prompt,
-        );
-
-        // Simple static UI prompts may try direct client generation; complex apps use the server agent + Chrome/tsc pipeline.
-        if (canUseDirectClient(cfg) && !requiresServerAgenticPipeline) {
-          try {
-            data = await executeDirectGenerate({
-              prompt,
-              config: cfg,
-              signal: abortController.signal,
-              onProgress: (ev) => {
-                setAiStreamProgress((prev) => {
-                  const base = prev || {
-                    phase: 'Generating...',
-                    completedFiles: [],
-                    charsReceived: 0,
-                    startedAt,
-                  };
-                  return {
-                    ...base,
-                    phase: ev.phase || base.phase,
-                    activeFile: ev.activeFile ?? base.activeFile,
-                    completedFiles: ev.completedFiles ?? base.completedFiles,
-                    charsReceived: ev.chars ?? base.charsReceived,
-                  };
-                });
-              },
-            });
-          } catch (directErr) {
-            console.warn('[Direct Client AI] Direct connection failed, falling back to server stream:', directErr);
-          }
-        }
-
-        if (!data) {
+        // Route through Mist's full agentic server pipeline (tsc + esbuild + Chrome visual/gameplay verification)
+        // cleanly by default when signed in; only fall back to browser-direct BYOK on network/offline failure.
+        try {
           const idToken = await currentUser.getIdToken();
           const resp = await fetch('/api/ai/generate/stream', {
             method: 'POST',
@@ -825,7 +793,40 @@ export default function App() {
             files?: Array<{ path: string; language?: ProjectFile['language']; content: string }>;
             toolActivities?: AgentToolActivity[];
             terminalEntries?: TerminalLogEntry[];
+            verificationReport?: VerificationSummaryReport;
+            telemetry?: BuilderTelemetrySummary;
           };
+        } catch (serverErr) {
+          const isAbort =
+            abortController.signal.aborted ||
+            (serverErr instanceof Error && serverErr.name === 'AbortError');
+          const hasIncident = Boolean((serverErr as Error & { incident?: ModelHealthIncident })?.incident);
+          if (isAbort || hasIncident || !canUseDirectClient(cfg)) {
+            throw serverErr;
+          }
+          console.warn('[Mist Generate] Server stream unavailable, trying direct BYOK fallback:', serverErr);
+          data = await executeDirectGenerate({
+            prompt,
+            config: cfg,
+            signal: abortController.signal,
+            onProgress: (ev) => {
+              setAiStreamProgress((prev) => {
+                const base = prev || {
+                  phase: 'Generating...',
+                  completedFiles: [],
+                  charsReceived: 0,
+                  startedAt,
+                };
+                return {
+                  ...base,
+                  phase: ev.phase || base.phase,
+                  activeFile: ev.activeFile ?? base.activeFile,
+                  completedFiles: ev.completedFiles ?? base.completedFiles,
+                  charsReceived: ev.chars ?? base.charsReceived,
+                };
+              });
+            },
+          });
         }
 
         if (!data || !Array.isArray(data.files) || data.files.length === 0) {

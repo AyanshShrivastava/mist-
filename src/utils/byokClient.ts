@@ -651,6 +651,35 @@ async function withGatewaySchedule<T>(
   }
 }
 
+function stripImagePartsFromMessages(messages: ByokChatMessage[]): {
+  hadImages: boolean;
+  stripped: ByokChatMessage[];
+} {
+  let hadImages = false;
+  const stripped = messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    const textParts: ByokMessageContentPart[] = [];
+    for (const part of m.content) {
+      if (part.type === 'image_url') {
+        hadImages = true;
+      } else {
+        textParts.push(part);
+      }
+    }
+    if (hadImages) {
+      textParts.push({
+        type: 'text',
+        text: '[Rendered Chrome screenshot attachment omitted because this model endpoint only accepts text parts.]',
+      });
+    }
+    return {
+      ...m,
+      content: textParts.length === 1 && textParts[0].type === 'text' ? textParts[0].text || '' : textParts,
+    };
+  });
+  return { hadImages, stripped };
+}
+
 /**
  * Executes a single OpenAI-compatible agent turn with native tool calling support,
  * group-aware conversation validation, provider-aware backoff/jitter, deduplication,
@@ -706,12 +735,13 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
       limitTokens: number;
       useJsonFormat: boolean;
       includeTools: boolean;
+      overrideMessages?: ByokChatMessage[];
     }) => {
       attempts += 1;
       const t0 = Date.now();
       const body: Record<string, unknown> = {
         model: config.model,
-        messages: sanitizedMessages,
+        messages: opts.overrideMessages || sanitizedMessages,
         temperature,
         max_tokens: opts.limitTokens,
       };
@@ -801,9 +831,17 @@ export async function callByokAgentTurn(params: ByokAgentTurnOptions): Promise<B
         resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: usedTools });
       }
 
-      if (!resp.ok && resp.status === 400 && usedTools) {
+      if (!resp.ok && resp.status === 400) {
         const errText = redactSecrets(await resp.text());
-        if (/tool|function|tool_choice|unsupported|schema/i.test(errText)) {
+        const imgCheck = stripImagePartsFromMessages(sanitizedMessages);
+        if (imgCheck.hadImages && /image|vision|multimodal|media|content|url/i.test(errText)) {
+          resp = await sendTurn({
+            limitTokens: maxTokens,
+            useJsonFormat: jsonMode,
+            includeTools: usedTools,
+            overrideMessages: imgCheck.stripped,
+          });
+        } else if (usedTools && /tool|function|tool_choice|unsupported|schema/i.test(errText)) {
           usedTools = false;
           toolsUnsupported = true;
           resp = await sendTurn({ limitTokens: maxTokens, useJsonFormat: jsonMode, includeTools: false });
